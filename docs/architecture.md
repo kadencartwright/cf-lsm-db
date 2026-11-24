@@ -1,0 +1,314 @@
+# Architecture and decision notes
+
+This is a research prototype of an ordered key-value LSM in the style of
+SlateDB, built natively on Cloudflare primitives: one Durable Object (DO) owns
+each shard and is its single writer, immutable WAL/SST objects live in R2,
+fixed-snapshot reads run in a separate reader that needs only R2, and
+compaction runs as a bounded Queue job. Everything here was run and tested
+only against local emulators (`alchemy dev` / Miniflare / workerd). Nothing in
+this document is evidence of production behavior.
+
+## 1. Durability contract (R2-authoritative baseline)
+
+A write is acknowledged only after both of these happen:
+
+1. Its immutable WAL object `s/<shard>/wal/<epoch>-<firstSeq>-<rand>.wal` is
+   fully uploaded to R2.
+2. The next numbered commit record `s/<shard>/commit/<gen>` that references
+   that WAL is created with `If-None-Match: *`. In the Workers API this is
+   `onlyIf: { etagDoesNotMatch: "*" }`.
+
+R2 alone is enough to reconstruct every acknowledged mutation, every dedupe
+receipt still inside its window, and every snapshot lease. The DO keeps two
+rows in SQLite, neither of them authoritative:
+
+- `meta.shard`: which shard this object instance is bound to.
+- `meta.checkpointGen`: a hint for bootstrap. It is written once per
+  checkpoint, never once per mutation.
+
+In-memory state (memtables, the receipt map, the job registry) is disposable.
+The decisive tests delete the DO's SQLite and memory, keep R2, and verify that
+everything comes back (§9).
+
+There is no DO-journal fast-ack mode. A mode that acknowledged after a DO
+SQLite write and uploaded to R2 later would be a different contract: SQLite
+would then be the sole home of acknowledged data until upload, and an "erase
+DO state" test would lose data by design. It would have to be a separate,
+opt-in mode with its own name and its own tests. It is not implemented here.
+
+## 2. Publication protocol
+
+```
+client ─► API Worker ─► ShardOwner DO (single writer)
+                         │ 1. queue request (bounded buffer, dedupe check)
+                         │ 2. seal group: assign seqs, encode WAL
+                         │ 3. PUT wal/<unique>          ← overlaps earlier groups
+                         │ 4. PUT-IF-ABSENT commit/<g+1> (serial; waits for 3 and for g)
+                         │ 5. apply to memtable, record receipts, resolve clients
+```
+
+- **Upload the artifact first, publish second, reclaim later.** An object that
+  exists in R2 is not live because it exists. It is live only when the folded
+  commit chain references it. Orphans of crashed uploads stay invisible and are
+  collected after `orphanGraceMs`.
+- **Metadata is published serially.** Each commit step is chained after the
+  previous one (`enqueueCommit`), so generation g+2 is never attempted before
+  g+1 resolves. WAL uploads of later groups overlap, up to `pipelineDepth`.
+- **Logical sequence and generation are separate.** `seq` numbers user
+  batches. One seq per batch, and every key in the batch shares it. `gen`
+  numbers commit records. Flush, compaction, snapshot, GC and claim records
+  advance `gen` but not `seq`.
+- **Group commit.** Requests accumulate for up to `groupDelayMs` or
+  `groupBytes`. Each sealed group becomes one WAL object and one commit record,
+  which costs 2 R2 Class A operations however many batches the group holds.
+- **Pending data stays invisible.** The memtable and receipts change only after
+  step 4 succeeds. If the process dies after step 4 but before step 5, the
+  write is recovered forward from R2 (tested).
+
+### Ambiguous outcomes
+
+Every storage error is treated as ambiguous. The engine retries the same
+idempotent operation. A WAL retry re-sends the same bytes to the same unique
+key. A commit retry re-issues the same conditional create. If the create
+reports the key as already present, the engine reads the slot and compares
+hashes. Equal bytes mean an earlier attempt landed, so the write is a success.
+Different bytes mean another writer owns the slot, so this writer is fenced.
+
+The engine never takes a negative read as proof that an in-flight PUT failed.
+If retries run out (`storageRetries`), the incarnation poisons itself
+(`Ambiguous`) and refuses all further work. The next incarnation resolves the
+outcome from R2, and clients resolve it by retrying with their `requestId`.
+
+## 3. Fencing and owner epochs
+
+Every new engine incarnation does the following:
+
+1. Folds the chain.
+2. Publishes a `claim` record at the next slot, with `epoch = prev + 1` and a
+   random owner token.
+
+After that, the fold rejects any non-claim record whose epoch or owner does
+not match the latest claim. Fencing comes from create-if-absent on numbered
+slots. Here is what happens to a stale writer that resumes after a takeover:
+
+- Its commit targets a slot that already holds the newcomer's claim (or a
+  later record), so the create fails.
+- Its next read of the slot shows a foreign owner, so it stops with `Fenced`.
+- It cannot skip ahead, because it never creates g+2 before it has resolved
+  g+1 as its own.
+
+DO single-threading is not relied on for atomicity across `await R2` calls, and
+it does not fence in-flight I/O. The test "paused old writer resuming after
+replacement" pauses writer A after its WAL upload and immediately before its
+commit. Writer B then claims and writes. When A is released, its commit is
+rejected and its WAL stays an orphan.
+
+There are some deliberate costs:
+
+- Each DO cold start costs one claim PUT plus the recovery reads (§8).
+- A fenced incarnation drops its engine, and the next request opens a fresh
+  incarnation.
+- A permanently split-brained pair of live instances would leapfrog each
+  other's claims. Each would still fail safely (no lost acknowledged writes),
+  but neither would make progress. The single-instance guarantee of Durable
+  Objects is what prevents that in normal operation.
+
+Commit slots are never deleted. If a stale slot were removed and recreated,
+create-if-absent would lose its fencing power. Metadata GC is future work. It
+needs a durable low-water mark that every writer and reader honors, plus a
+rule that no writer may target a slot below it. Until then the history grows
+by roughly 0.3–1 KB per commit.
+
+## 4. Recovery and head discovery
+
+`loadChain` performs these steps:
+
+1. **Pick a checkpoint candidate.** Candidates come from the DO SQLite hint,
+   then the mutable R2 `head` hint, then a listing of `ckpt/`. Every candidate
+   is validated: `ckpt/<g>` must parse, and its `commitHash` must equal the
+   SHA-256 of the canonical `commit/<g>`. A forged or stale checkpoint (tested
+   with `ckpt/99` plus a lying `head`) is ignored. The largest filename is
+   never trusted.
+2. **Fold the tail.** List `commit/` after the checkpoint and fold each record.
+   Each one needs `gen = prev+1`, `parent = prev.hash`, and a valid
+   owner/epoch. A gap is treated as corruption, not as the end of history.
+   Finally, probe the next slot.
+3. **Replay the hot tail.** GET every live WAL, verify its SHA-256 against the
+   manifest, and apply it to a fresh memtable. Rebuild dedupe receipts from the
+   WAL entries and from live receipt segments, keeping only those inside the
+   window.
+4. **Claim** a new epoch (§3). If another claimant won the slot, reload and
+   retry.
+
+A checkpoint (`ckpt/<g>`, a create-if-absent copy of the folded state) is
+written every `checkpointEvery` generations. A checkpoint is also written right
+after a recovery that had to replay a long tail. Checkpoints bound normal
+replay. Their absence never affects correctness.
+
+## 5. Read path
+
+- **Current reads go through the owner DO.** They read
+  `memtable (active + frozen) → L0 newest-first → L1` at
+  `atSeq = lastSeq` and return the shard's committed `seq`.
+- **Session reads.** `minSeq` waits until the owner has published that seq,
+  for at most 5 s. A seq that was never assigned fails at once with
+  `SequenceNotReached` (409).
+- **Receipts.** Each receipt carries `{shard, seq, gen, epoch, requestId}`.
+- **Fixed-snapshot reads go through `SnapshotReader` in the API Worker.**
+  These do not involve the owner. The reader discovers the manifest the same
+  way recovery does. It caches the manifest for at most
+  `min(1 s, gcGraceMs/4)` and refreshes it by probing `commit/<gen+1>`. It
+  overlays the published but unflushed WAL tail, so snapshots newer than the
+  last flush are served from R2 alone.
+- **Expired or released snapshots.** A snapshot that is absent or past
+  `expiresAt` fails with `SnapshotExpired` (410), and the client must open a
+  new one. Because the manifest cache is bounded, a released snapshot can stay
+  readable for up to that cache age. That window is shorter than the GC grace,
+  so the data it reads is still intact.
+- **Published reads.** `GET /v1/published/<shard>/kv/<key>?minSeq=` reads the
+  latest published state from R2 without the owner, with bounded staleness.
+- **SST access.** One ranged GET reads the table tail (bloom + index + meta +
+  footer), using `tailOffset` from the manifest. One ranged GET then reads each
+  needed block. Both are cached in a byte-bounded LRU keyed by
+  `objectKey@offset+length`. Object keys are unique and never rewritten, so the
+  cache never needs invalidation and can be dropped at any time. Concurrent
+  misses share one GET.
+
+## 6. SST format v1
+
+- **Data blocks.** Each block holds records `[varint klen][key][u64 seq][u8 kind][varint vlen][value]`
+  sorted by (key asc, seq desc), then a CRC32. Every version, including
+  tombstones, is a separate record.
+- **Bloom section.** Double-hashed FNV-1a with an fmix32 finalizer, at
+  `bloomBitsPerKey` bits per key (default 10; the measured false-positive
+  rate is under 3%).
+- **Sparse index section.** One entry per block: first and last (key, seq),
+  plus the block's offset and length.
+- **Meta section.** JSON with counts, the min/max key and min/max seq.
+- **Footer.** 56 bytes: magic, version, section offsets and a footer CRC.
+- **Configuration.** Block size (`blockBytes`), compaction table size
+  (`tableBytes`) and flush threshold (`flushBytes`) can all be set through
+  `SLATE_CONFIG`.
+- **Bounded memory.** A flush writes one L0 table from a frozen memtable. Its
+  size is bounded by `maxUnflushedBytes`.
+
+## 7. Flush, compaction, retention
+
+**Flush (owner, background).** A flush freezes the active memtable and builds
+one L0 SST. It also writes a receipt segment (`rcpt/…`) holding the dedupe
+receipts of the flushed range that are still inside the window. It then
+publishes `flush{upTo, sst, walKeys, receipts}`. The flushed WALs are retired
+in the same record. Frozen memtables are never mutated, and iterators over the
+active memtable are stable because its key array and version lists are
+copy-on-write.
+
+**Compaction (Queue job, outside the write path):**
+
+1. **Plan (owner).** Choose the oldest L0 tables, up to
+   `maxCompactionInputBytes`, plus every overlapping L1 table. Record the
+   retention set (unexpired snapshot seqs below the job's `maxInputSeq`).
+   Assign a job token `epoch:owner:jobId` and a lease.
+2. **Execute (consumer).** Register a unique attempt id with the owner, which
+   protects the attempt's outputs from orphan GC. Stream a k-way merge with
+   bounded memory: one read-ahead chunk per input (1 MiB by default), plus the
+   one output table being built. Apply snapshot-aware retention. Split outputs
+   at `tableBytes` without ever splitting one key's versions. Name each output
+   `sst/c-<jobId>-<attempt>-<n>.sst`.
+3. **Install (owner).** Validate the token, the job state and the attempt
+   registration. Read each output's tail from R2 and check its metadata against
+   the claimed reference (existence is not enough). Check coverage: outputs
+   must be within the input key range, sorted and non-overlapping, have
+   `maxSeq ≤ maxInputSeq`, and hold no more records than the inputs. Then,
+   inside the serial publication step, check against the current state that
+   the input set is still exactly live, that the L0 inputs are still the
+   oldest tables, that no unexpected L1 overlap exists, and that every live
+   snapshot below `maxInputSeq` is in the job's retention set.
+
+The validation compares sets, not generations, so unrelated foreground commits
+and new flushes during a job do not starve it (tested).
+
+**Retention.** For each key, compaction keeps the newest version, plus the
+newest version at or below each retained snapshot seq. L1 is the bottom level,
+so a trailing tombstone with nothing older retained is dropped. A tombstone
+that shadows a retained older value is kept, so values are never resurrected.
+A mutation test that breaks either rule makes the randomized model fail.
+
+**Duplicates and staleness.** These outcomes are idempotent:
+
+- A second delivery of an installed job is rejected before it starts.
+- A concurrent duplicate attempt loses at install time.
+- A job whose token belongs to an old epoch, or whose lease expired, is
+  rejected, and its outputs become orphans.
+- Once a job is aborted, its outputs can never be adopted.
+
+**Dispatch reconciliation.** The DO alarm runs `maintain()`. It re-plans when
+L0 is over the trigger. It re-dispatches active jobs that were never
+dispatched, or that have shown no progress for 30 s, and it aborts expired
+leases. Alarms are sparse: one is armed only when work becomes due earlier
+than the alarm already armed.
+
+## 8. Garbage collection
+
+The owner runs GC in bounded passes. It never deletes `commit/` or `ckpt/`.
+
+1. **Retired objects** (flushed WALs, compacted inputs, expired receipt
+   segments) are deleted once they have been retired for `gcGraceMs`, unless
+   an active job pins them as inputs. The deletion is then recorded in the
+   chain (`gc{deleted}`). If deletion succeeds but recording does not, the
+   delete is repeated later, which is harmless.
+2. **Orphans** are unreferenced objects under `wal/`, `sst/` and `rcpt/` that
+   are older than `orphanGraceMs`. They are skipped if they are in-flight
+   uploads of this incarnation or outputs of a registered attempt of an active
+   job. These scans LIST, which is a Class A operation, so they run at most
+   once every `orphanScanIntervalMs`.
+
+**Reader safety rests on time.** The reader's manifest age is kept well below
+`gcGraceMs`. A reader that still hits a deleted file (tested with an
+artificially old manifest) refreshes its manifest and retries.
+
+**Snapshot safety comes from retention, not file pinning.** A snapshot keeps
+its versions alive inside whatever tables hold them.
+
+**Clock assumptions.** Grace periods compare the owner clock with R2 `uploaded`
+timestamps and with retire times recorded in the chain. Production needs
+explicit clock-skew margins.
+
+## 9. Idempotency
+
+The dedupe scope is a shard plus a `requestId`, of at most 128 bytes. Each WAL
+entry stores the requestId, the SHA-256 of the canonical normalized ops, and
+the commit timestamp.
+
+- A retry with the same id and contents returns the original receipt, marked
+  `deduplicated: true`.
+- A retry with the same id and different contents fails with
+  `IdempotencyKeyReused` (422).
+- A concurrent retry while the original is still pending attaches to the same
+  promise.
+
+The retention window is `dedupeWindowMs`, 10 minutes by default, measured from
+the original commit. Receipts outlive the WALs they came from because flush
+copies them into receipt segments, which expire through `receiptExpire`
+records. A retry after the window may be applied again. This is documented
+behavior, not a bug.
+
+## 10. Static routing
+
+The routing segment is the key bytes before the first `/`. A key's shard is
+`FNV-1a(segment) mod SHARD_COUNT`, with 4 shards by default. A batch that
+spans shards is rejected. Ordered scans route by prefix. There are no
+cross-shard transactions and no global snapshot. Every `seq` is per shard.
+
+## 11. Testing scope and fidelity
+
+- **Real emulation.** The workerd tests use the real emulated bindings
+  (DO SQLite, R2, Queues) through `@cloudflare/vitest-plugin`.
+- **Distributed failures are injected, not emulated.** The emulator cannot
+  naturally produce crashes at precise points, lost responses or paused
+  writers. Those scenarios wrap the real R2 binding in `FaultStore`, which
+  throws before or after a specific operation, delays it, or pauses it on a
+  gate. These tests model those failures. They do not prove behavior under
+  real network partitions or under R2's production consistency.
+- **Process-level failures.** `pnpm test:e2e` runs `alchemy dev` and
+  SIGKILLs the whole process group while writes are in flight. It then
+  deletes the shard's DO SQLite files on disk and restarts the runtime.

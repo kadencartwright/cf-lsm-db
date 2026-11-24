@@ -1,0 +1,39 @@
+{
+  "name": "cloudflare-slate",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local-only Cloudflare-native ordered KV LSM (R2-authoritative WAL/SST, Durable Object shard owners) \u2014 research prototype",
+  "packageManager": "pnpm@11.20.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test:unit": "vitest run -c vitest.node.config.ts",
+    "test:workers": "vitest run -c vitest.config.ts",
+    "test:e2e": "node --import tsx scripts/e2e-recovery.ts",
+    "test": "pnpm typecheck && pnpm test:unit && pnpm test:workers",
+    "verify": "pnpm test && pnpm test:e2e",
+    "dev": "node --import tsx scripts/dev.ts",
+    "demo": "node --import tsx scripts/demo.ts",
+    "restart-check": "node --import tsx scripts/restart.ts",
+    "bench": "node --import tsx scripts/bench.ts",
+    "reset": "node -e \"for (const d of ['.alchemy','.local']) require('fs').rmSync(d,{recursive:true,force:true})\"",
+    "deploy": "node -e \"console.error('cloudflare-slate is local-only; deploy is intentionally unsupported'); process.exit(1)\""
+  },
+  "dependencies": {
+    "effect": "4.1.4"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@cloudflare/vitest-plugin": "1.7.0",
+    "@cloudflare/workers-types": "5.20261108.1",
+    "@effect/platform-node": "4.1.4",
+    "@types/node": "26.6.6",
+    "alchemy": "2.0.0-beta.87",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "4.1.12"
+  }
+}

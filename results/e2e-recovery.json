@@ -1,0 +1,81 @@
+{
+  "instance": "e2e-mwvbv5mj",
+  "startedAt": "2026-11-24T23:30:25.724Z",
+  "config": {
+    "flushBytes": 65536,
+    "blockBytes": 1024,
+    "tableBytes": 65536,
+    "l0CompactTrigger": 3,
+    "checkpointEvery": 16,
+    "groupDelayMs": 2
+  },
+  "crash": {
+    "inflight": 40,
+    "ackedBeforeKill": 13,
+    "lostAcks": 27,
+    "lostButCommitted": 27
+  },
+  "erased": {
+    "doId": "b33c777e69e1693a200baff0ac20d03db6cdbf3ad708c16ba3111ffbbdec3539",
+    "removed": [
+      "b33c777e69e1693a200baff0ac20d03db6cdbf3ad708c16ba3111ffbbdec3539.sqlite",
+      "b33c777e69e1693a200baff0ac20d03db6cdbf3ad708c16ba3111ffbbdec3539.sqlite-shm",
+      "b33c777e69e1693a200baff0ac20d03db6cdbf3ad708c16ba3111ffbbdec3539.sqlite-wal"
+    ],
+    "otherDoFilesKept": [
+      "c78bc7950a92a0dc2383a9973c215e54e083c140795d19c445f2a563dda8707d.sqlite",
+      "c78bc7950a92a0dc2383a9973c215e54e083c140795d19c445f2a563dda8707d.sqlite-shm",
+      "c78bc7950a92a0dc2383a9973c215e54e083c140795d19c445f2a563dda8707d.sqlite-wal",
+      "metadata.sqlite",
+      "metadata.sqlite-shm",
+      "metadata.sqlite-wal"
+    ],
+    "doFilesBefore": 9,
+    "r2FilesPreserved": 5048
+  },
+  "shard": 1,
+  "segment": "acc1",
+  "ackedBatches": 190,
+  "keysVerified": 550,
+  "snapshot": {
+    "id": "d61d009558f3c17e",
+    "seq": 120,
+    "keys": 343
+  },
+  "receiptsVerified": 190,
+  "before": {
+    "gen": 16,
+    "epoch": 1,
+    "lastSeq": 150,
+    "wals": 3,
+    "l0": 0,
+    "l1": 2
+  },
+  "after": {
+    "gen": 20,
+    "epoch": 2,
+    "lastSeq": 190,
+    "recovery": {
+      "replayedRecords": 3,
+      "walsReplayed": 6,
+      "checkpointGen": 16,
+      "ms": 29
+    },
+    "recoveryR2": {
+      "get": 16,
+      "rangeGet": 0,
+      "head": 0,
+      "put": 0,
+      "putIfAbsent": 1,
+      "putIfAbsentConflict": 0,
+      "list": 1,
+      "delete": 0,
+      "deletedKeys": 0,
+      "bytesRead": 63588,
+      "bytesWritten": 194,
+      "classA": 2,
+      "classB": 16
+    }
+  },
+  "result": "PASS"
+}

@@ -1,0 +1,6 @@
+packages: []
+overrides:
+  "@effect/sql-d1": "4.1.4"
+allowBuilds:
+  esbuild: true
+  workerd: true
