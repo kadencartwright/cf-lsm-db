@@ -16,9 +16,17 @@ Mutation checks (run manually during development, then reverted): removing snaps
 
 ## Decisive recovery evidence (process-level, `pnpm test:e2e`)
 
-- Shard 1: 190 batches tracked (40 in flight at SIGKILL: 13 acknowledged before the kill, 27 lost acknowledgements, of which 27 had in fact committed — each verified atomic (all keys or none) and deduplicated on retry).
-- Deleted only `b33c777e69e1693a200baff0ac20d03db6cdbf3ad708c16ba3111ffbbdec3539.sqlite, b33c777e69e1693a200baff0ac20d03db6cdbf3ad708c16ba3111ffbbdec3539.sqlite-shm, b33c777e69e1693a200baff0ac20d03db6cdbf3ad708c16ba3111ffbbdec3539.sqlite-wal` from the stopped runtime's DO directory; other DO files kept: 6; files under the shared emulated R2 store (`.alchemy/local/r2`) unchanged: 5048.
-- After restart the DO had empty SQLite; recovery: {"replayedRecords": 3, "walsReplayed": 6, "checkpointGen": 16, "ms": 29}, R2 ops 2 Class A / 16 Class B. Epoch 1 → 2.
-- Verified: 550 keys equal to the reference model (all acknowledged batches and deletions), snapshot `d61d009558f3c17e` at seq 120 (343 keys) identical via the independent reader, 190 dedupe receipts returned the original seq, requestId reuse with other contents → 422, other shard untouched.
+Latest run (2026-11-24T23:32:20.010Z), recorded in `results/e2e-recovery.json`:
+
+- **Batches.** Shard 1 had 190 batches tracked. 40 were in flight when the runtime was SIGKILLed: 20 were acknowledged before the kill, and 20 lost their acknowledgement. Of those 20, 0 had actually committed. Every lost-ack batch was checked for atomicity (all of its keys or none) and then retried with the same requestId. Retries of committed batches were deduplicated; retries of uncommitted ones were applied fresh.
+- **An earlier run** of the same script (before a launcher fix that kills orphaned workerd processes) hit the other branch. 13 batches were acknowledged before the kill and 27 acknowledgements were lost; all 27 of those batches had in fact committed and deduplicated on retry. Together the two runs cover both lost-ack outcomes.
+- **What was deleted.** With the runtime stopped, only `0914d39827d0182d09284d8c7e031ce50823f898e8bff3d1dc7c2f76505fb161.sqlite, 0914d39827d0182d09284d8c7e031ce50823f898e8bff3d1dc7c2f76505fb161.sqlite-shm, 0914d39827d0182d09284d8c7e031ce50823f898e8bff3d1dc7c2f76505fb161.sqlite-wal` was deleted. 6 other DO files were kept. The 5257 files under the shared emulated R2 store (`.alchemy/local/r2`) were unchanged.
+- **Recovery.** After the restart the DO's SQLite was empty. Recovery reported `{"replayedRecords": 1, "walsReplayed": 4, "checkpointGen": 16, "ms": 29}` and cost 2 Class A and 12 Class B R2 operations. The owner epoch went from 1 to 2.
+- **Verified after recovery:**
+  - 550 keys matched the reference model, covering every acknowledged batch and deletion.
+  - Snapshot `0a5d402ef2530b1f` at seq 120 (343 keys) read back identically through the independent reader.
+  - 190 dedupe receipts returned their original seq.
+  - Reusing a requestId with different contents returned 422.
+  - The other shard was untouched.
 
 The in-runtime variant (`test/workers/durable.test.ts`, "DECISIVE") additionally deletes the DO's SQLite via `ctx.storage.deleteAll()` + abort and checks the same properties plus that only the `meta` table (≤2 rows) exists afterwards.

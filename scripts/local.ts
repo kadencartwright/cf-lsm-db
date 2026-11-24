@@ -9,7 +9,7 @@
  * resource without "(local)".
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import * as Effect from "effect/Effect";
@@ -102,13 +102,53 @@ export async function startFixture(o: FixtureOptions): Promise<Fixture> {
   throw new Error(`alchemy dev did not become ready:\n${out}`);
 }
 
-/** Stop the whole process group. `hard` = SIGKILL (simulated machine/runtime crash). */
+/** All descendant pids of `pid` (Linux /proc). Alchemy's sidecar starts workerd in its own process group. */
+function descendants(pid: number): { pid: number; pgid: number }[] {
+  const kids = new Map<number, { pid: number; pgid: number }[]>();
+  try {
+    for (const d of readdirSync("/proc")) {
+      if (!/^\d+$/.test(d)) continue;
+      try {
+        const stat = readFileSync(`/proc/${d}/stat`, "utf8");
+        const f = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        const ppid = Number(f[1]);
+        const pgid = Number(f[2]);
+        if (!kids.has(ppid)) kids.set(ppid, []);
+        kids.get(ppid)!.push({ pid: Number(d), pgid });
+      } catch {}
+    }
+  } catch {
+    return []; // non-Linux: fall back to the process group only
+  }
+  const out: { pid: number; pgid: number }[] = [];
+  const walk = (p: number) => {
+    for (const k of kids.get(p) ?? []) {
+      out.push(k);
+      walk(k.pid);
+    }
+  };
+  walk(pid);
+  return out;
+}
+
+/** Stop the fixture's whole process tree. `hard` = SIGKILL (simulated machine/runtime crash). */
 export async function stopFixture(f: Fixture, hard = false) {
   if (f.child.exitCode !== null || f.child.signalCode !== null) return;
   const done = new Promise<void>((r) => f.child.once("exit", () => r()));
+  const tree = descendants(f.child.pid!);
+  const sig = hard ? "SIGKILL" : "SIGTERM";
   try {
-    process.kill(-f.child.pid!, hard ? "SIGKILL" : "SIGTERM");
+    process.kill(-f.child.pid!, sig);
   } catch {}
+  for (const pgid of new Set(tree.map((t) => t.pgid)))
+    if (pgid !== f.child.pid)
+      try {
+        process.kill(-pgid, sig);
+      } catch {}
+  for (const t of tree)
+    try {
+      process.kill(t.pid, sig);
+    } catch {}
   const t = setTimeout(() => {
     try {
       process.kill(-f.child.pid!, "SIGKILL");
@@ -116,6 +156,10 @@ export async function stopFixture(f: Fixture, hard = false) {
   }, 10_000);
   await done;
   clearTimeout(t);
+  for (const t2 of tree)
+    try {
+      process.kill(t2.pid, "SIGKILL");
+    } catch {}
   // workerd grandchildren share the group; give the OS a moment to release ports/files.
   await new Promise((r) => setTimeout(r, 300));
 }
