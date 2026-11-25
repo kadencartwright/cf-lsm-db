@@ -276,12 +276,14 @@ export class CommandError extends Schema.TaggedError<CommandError>()("CommandErr
  * written to the process; `okCodes` (default [0]) are successful exit codes;
  * `inherit` streams the child's output to this process instead of capturing it.
  */
-export const exec = (command: string, args: readonly string[], o: { stdin?: string; okCodes?: readonly number[]; inherit?: boolean } = {}) =>
+export const exec = (command: string, args: readonly string[], o: { stdin?: string; okCodes?: readonly number[]; inherit?: boolean; cwd?: string; env?: Record<string, string> } = {}) =>
   Effect.scoped(
     Effect.gen(function* () {
       const h = yield* ChildProcess.make(command, args, {
         stdin: o.stdin === undefined ? "ignore" : Stream.make(new TextEncoder().encode(o.stdin)),
         ...(o.inherit ? { stdout: "inherit" as const, stderr: "inherit" as const } : {}),
+        ...(o.cwd ? { cwd: o.cwd } : {}),
+        ...(o.env ? { env: o.env } : {}),
       }).pipe(Effect.mapError((e) => new CommandError({ command: `${command} ${args[0] ?? ""}`, exitCode: -1, stderr: e.message })));
       const text = (s: Stream.Stream<Uint8Array, unknown>) => s.pipe(Stream.decodeText(), Stream.mkString, Effect.orElseSucceed(() => ""));
       const [stdout, stderr, code] = yield* Effect.all([o.inherit ? Effect.succeed("") : text(h.stdout), o.inherit ? Effect.succeed("") : text(h.stderr), h.exitCode.pipe(Effect.orElseSucceed(() => -1))], { concurrency: 3 });
