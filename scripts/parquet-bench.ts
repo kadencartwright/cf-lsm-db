@@ -9,7 +9,7 @@ import { cpus } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { writeParquet as writeV0 } from "../.local/parquet_v0.ts";
+import { writeParquet as writeV0 } from "./bench/parquet-v0.ts"; // frozen copy of the original TS writer (variant A)
 import { events, toColumns } from "../src/lake/events.ts";
 import { EVENTS_SCHEMA } from "../src/lake/iceberg.ts";
 import { setGzip, writeParquet } from "../src/lake/parquet.ts";
