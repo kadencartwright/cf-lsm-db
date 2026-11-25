@@ -1,7 +1,9 @@
 {
   "compilerOptions": {
     "target": "ES2023",
-    "lib": ["ES2023"],
+    "lib": [
+      "ES2023"
+    ],
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "strict": true,
@@ -11,7 +13,25 @@
     "noImplicitOverride": true,
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": false,
-    "types": ["@cloudflare/workers-types", "node", "@cloudflare/vitest-plugin/types"]
+    "types": [
+      "@cloudflare/workers-types",
+      "node",
+      "@cloudflare/vitest-plugin/types"
+    ]
   },
-  "include": ["src/**/*.ts", "rivet/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "infra/**/*.ts", "alchemy.run.ts", "vitest.config.ts", "vitest.node.config.ts"]
+  "include": [
+    "packages/*/src/**/*.ts",
+    "packages/*/test/**/*.ts",
+    "packages/*/scripts/**/*.ts",
+    "packages/*/infra/**/*.ts",
+    "packages/*/examples/**/*.ts",
+    "packages/*/*.ts",
+    "apps/*/src/**/*.ts",
+    "apps/*/test/**/*.ts",
+    "apps/*/scripts/**/*.ts",
+    "apps/*/*.ts",
+    "hosts/*/src/**/*.ts",
+    "hosts/*/*.ts",
+    "scripts/**/*.ts"
+  ]
 }

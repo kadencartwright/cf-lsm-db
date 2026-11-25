@@ -1,0 +1,38 @@
+{
+  "name": "@slate/lsm-r2-db",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Ordered KV LSM database: R2/S3-authoritative WAL+SST, single-writer shards (Durable Objects or any host), MVCC snapshots, idempotent batches. No analytics/Iceberg knowledge.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./cloudflare": "./src/cloudflare/index.ts",
+    "./cloudflare/worker": "./src/cloudflare/worker.ts",
+    "./adapters/s3": "./src/adapters/s3.ts",
+    "./adapters/r2": "./src/adapters/r2.ts",
+    "./adapters/memory": "./src/adapters/memory.ts",
+    "./testing": "./src/testing.ts",
+    "./dev-tools": "./scripts/local.ts"
+  },
+  "scripts": {
+    "test": "pnpm test:unit && pnpm test:workers",
+    "test:unit": "vitest run -c vitest.node.config.ts",
+    "test:workers": "vitest run -c vitest.config.ts",
+    "test:e2e": "node --import tsx scripts/e2e-recovery.ts",
+    "verify": "pnpm test && pnpm test:e2e",
+    "dev": "node --import tsx scripts/dev.ts",
+    "demo": "node --import tsx scripts/demo.ts",
+    "example": "node --import tsx examples/documents.ts",
+    "restart-check": "node --import tsx scripts/restart.ts",
+    "bench": "node --import tsx scripts/bench.ts",
+    "max-throughput": "node --import tsx scripts/max-throughput.ts",
+    "s3-check": "node --import tsx scripts/s3-cas-check.ts",
+    "reset": "node -e \"for (const d of ['.alchemy','.local']) require('fs').rmSync(d,{recursive:true,force:true})\""
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "4.1.4",
+    "@effect/platform-node": "4.1.4"
+  }
+}

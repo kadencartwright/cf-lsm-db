@@ -1,0 +1,23 @@
+{
+  "name": "@slate/lsm-r2-db-rivet-host",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Optional host: runs @slate/lsm-r2-db shards as Rivet Durable Objects on a local Docker swarm with RustFS (S3).",
+  "scripts": {
+    "up": "node --import tsx rivet.ts up",
+    "down": "node --import tsx rivet.ts down",
+    "bench": "node --import tsx rivet-bench.ts",
+    "max": "node --import tsx rivet-max.ts"
+  },
+  "dependencies": {
+    "@slate/lsm-r2-db": "workspace:*"
+  },
+  "devDependencies": {
+    "@alchemy.run/rivet": "2.0.0-beta.87",
+    "@alchemy.run/docker": "2.0.0-beta.87",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "4.1.4",
+    "@effect/platform-node": "4.1.4"
+  }
+}

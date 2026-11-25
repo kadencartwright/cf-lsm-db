@@ -6,4 +6,4 @@ dist/
 *.log
 .env*
 .dev.vars*
-wasm/parquet-writer/target/
+**/wasm-parquet-writer/target/
