@@ -49,5 +49,22 @@
     "overwrite_flush_compact_per_s": 345514,
     "recover_open_ms": 2.7,
     "recover_open_per_s": 371
+  },
+  "effect-v3": {
+    "at": "2026-11-25T18:14:54.024Z",
+    "node": "v24.19.0",
+    "n": 20000,
+    "write_batches_of_50_ms": 64.7,
+    "write_batches_of_50_per_s": 309204,
+    "point_get_memtable_ms": 4.2,
+    "point_get_memtable_per_s": 675330,
+    "point_get_sst_ms": 10.9,
+    "point_get_sst_per_s": 262395,
+    "scan_all_pages_1000_ms": 4.2,
+    "scan_all_pages_1000_per_s": 4707383,
+    "overwrite_flush_compact_ms": 165.3,
+    "overwrite_flush_compact_per_s": 362950,
+    "recover_open_ms": 2.9,
+    "recover_open_per_s": 341
   }
 }

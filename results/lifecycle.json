@@ -33,14 +33,14 @@
       "deletes": 1363
     },
     "recoverBefore": {
-      "ms": 5.4,
+      "ms": 6,
       "classA": 3,
       "classB": 5,
       "deletes": 0,
       "replayed": 0
     },
     "recoverAfter": {
-      "ms": 6,
+      "ms": 6.5,
       "classA": 3,
       "classB": 6,
       "deletes": 0,
@@ -63,6 +63,6 @@
     "bytesWhileLeased": 1190657,
     "bytesAfterExpiry": 238132,
     "retainedByLease": 952525,
-    "leaseId": "6b5e332033b23def"
+    "leaseId": "78f843c5d5d2d794"
   }
 }
