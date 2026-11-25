@@ -10,8 +10,9 @@
  * `/health` is unauthenticated and reveals nothing but liveness. Test hooks need
  * admin AND TEST_HOOKS=1, which only the local launcher and test configs set.
  */
+import { Effect } from "effect";
 import { sha256Hex, utf8 } from "../core/bytes.ts";
-import { SlateError } from "../core/types.ts";
+import { Forbidden, Unauthorized } from "../core/errors.ts";
 
 export type Role = "read" | "write" | "admin";
 const rank: Record<Role, number> = { read: 1, write: 2, admin: 3 };
@@ -39,21 +40,19 @@ function eq(a: string, b: string) {
   return d === 0;
 }
 
-/** Returns the caller's identity or throws Unauthorized / Forbidden. */
-export async function authenticate(req: Request, tokens: string | undefined, need: Role): Promise<{ name: string; role: Role }> {
-  const h = req.headers.get("authorization") ?? "";
-  const m = /^Bearer\s+(\S+)$/i.exec(h);
-  const list = entries(tokens);
-  if (!m || !list.length) throw new SlateError("Unauthorized", list.length ? "missing bearer token" : "API tokens are not configured (fail closed)", 401);
-  const hash = await sha256Hex(utf8(m[1]!));
-  let hit: TokenEntry | undefined;
-  for (const e of list) if (eq(e.sha256, hash)) hit = e;
-  if (!hit) throw new SlateError("Unauthorized", "unknown token", 401);
-  if (rank[hit.role] < rank[need]) throw new SlateError("Forbidden", `role ${hit.role} cannot perform a ${need} operation`, 403);
-  return { name: hit.name, role: hit.role };
-}
+/** The caller's identity from an `Authorization: Bearer` header, or Unauthorized / Forbidden. */
+export const authenticate = (authorization: string | null | undefined, tokens: string | undefined, need: Role): Effect.Effect<{ name: string; role: Role }, Unauthorized | Forbidden> =>
+  Effect.gen(function* () {
+    const m = /^Bearer\s+(\S+)$/i.exec(authorization ?? "");
+    const list = yield* Effect.try({ try: () => entries(tokens), catch: (e) => new Unauthorized({ message: `token configuration rejected: ${String(e)}` }) });
+    if (!m || !list.length) return yield* new Unauthorized({ message: list.length ? "missing bearer token" : "API tokens are not configured (fail closed)" });
+    const hash = yield* sha256Hex(utf8(m[1]!));
+    let hit: TokenEntry | undefined;
+    for (const e of list) if (eq(e.sha256, hash)) hit = e;
+    if (!hit) return yield* new Unauthorized({ message: "unknown token" });
+    if (rank[hit.role] < rank[need]) return yield* new Forbidden({ message: `role ${hit.role} cannot perform a ${need} operation` });
+    return { name: hit.name, role: hit.role };
+  });
 
 /** Helper for launchers/tests: the config entry for a raw token. */
-export async function tokenEntry(name: string, token: string, role: Role): Promise<TokenEntry> {
-  return { name, sha256: await sha256Hex(utf8(token)), role };
-}
+export const tokenEntry = (name: string, token: string, role: Role): Effect.Effect<TokenEntry> => sha256Hex(utf8(token)).pipe(Effect.map((sha256) => ({ name, sha256, role })));

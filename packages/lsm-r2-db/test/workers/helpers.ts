@@ -1,8 +1,9 @@
+import { Effect } from "effect";
 import { env, exports } from "cloudflare:workers";
 import { utf8, fromUtf8 } from "../../src/core/bytes.ts";
 import { type EngineDeps, ShardEngine } from "../../src/core/engine.ts";
 import { keys } from "../../src/core/manifest.ts";
-import { FaultStore, R2Store } from "../../src/core/store.ts";
+import { type FaultStore, faultStore, r2Store } from "../../src/core/store.ts";
 import { RangeCache } from "../../src/core/tables.ts";
 import type { Op } from "../../src/core/types.ts";
 import type { Env } from "../../src/cloudflare/shard-owner.ts";
@@ -23,12 +24,13 @@ export const freshShard = () => nextShard++ + Math.floor(Math.random() * 1e6) * 
 /** Engine factory over the REAL emulated R2 binding, wrapped in a fault-injection adapter. */
 export function harness(over: Parameters<typeof smallConfig>[0] = {}) {
   const shard = freshShard();
-  const r2 = new R2Store(E.SLATE_BUCKET);
+  const r2 = r2Store(E.SLATE_BUCKET);
   const clock = new FakeClock();
   const cfg = smallConfig(over);
-  const open = (fs: FaultStore = new FaultStore(r2), extra: Partial<EngineDeps> = {}) =>
+  /** Engines live in the calling test's scope (`it.live` provides one). */
+  const open = (fs: FaultStore = faultStore(r2), extra: Partial<EngineDeps> = {}) =>
     ShardEngine.open({ store: fs, shard, config: cfg, clock: clock.now, cache: new RangeCache(256 * 1024), ...extra });
-  return { shard, r2, clock, cfg, open, faults: () => new FaultStore(r2) };
+  return { shard, r2, clock, cfg, open, faults: () => faultStore(r2) };
 }
 
 export const put = (k: string, v: string): Op => ({ kind: "put", key: utf8(k), value: utf8(v) });
@@ -56,3 +58,9 @@ export async function until<T>(f: () => Promise<T>, ok: (t: T) => boolean, ms = 
     await new Promise((r) => setTimeout(r, 50));
   }
 }
+
+/** Effect versions for engine-level tests. */
+export const listKeysE = (prefix: string) => Effect.promise(() => listKeys(prefix));
+export const commitKeysE = (shard: number) => Effect.promise(() => commitKeys(shard));
+/** The failure tag of an effect ("ok" on success). */
+export const code = <A, E>(e: Effect.Effect<A, E>) => Effect.exit(e).pipe(Effect.map((x) => (x._tag === "Success" ? "ok" : String(((x.cause.reasons.find((r) => r._tag === "Fail") as { error?: { _tag?: string } } | undefined)?.error?._tag) ?? "defect"))));

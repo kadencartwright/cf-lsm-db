@@ -4,15 +4,24 @@
  * Local SQLite holds only rebuildable control state: the shard binding check and
  * a sparse checkpoint hint written once per checkpoint (not per mutation). Every
  * acknowledged mutation, receipt and snapshot lease lives in R2.
+ *
+ * Each engine incarnation lives in its own Scope (its commit worker, group
+ * sealing, flushes and checkpoints are fibers there); a restart or a dead engine
+ * closes that scope and the next request opens a new incarnation from R2.
+ * Every RPC method runs an Effect and returns its encoded Exit (see wire.ts);
+ * callers use `shardClient` to get typed Effects back.
  */
 import { DurableObject } from "cloudflare:workers";
+import { Effect, Exit, Scope, Semaphore } from "effect";
 import { runCompaction } from "../core/compactor.ts";
 import { type CompactionMessage, ShardEngine } from "../core/engine.ts";
+import { err, type SlateError } from "../core/errors.ts";
 import type { SstRef } from "../core/sst.ts";
-import { CountingStore, FaultStore, type FaultRule, R2Store } from "../core/store.ts";
+import { countingStore, type CountingStore, type FaultRule, faultStore, type FaultStore, r2Store } from "../core/store.ts";
 import { isolateCache } from "../core/tables.ts";
-import { defaultConfig, type EngineConfig, type Op, SlateError } from "../core/types.ts";
+import { defaultConfig, type EngineConfig, type Op } from "../core/types.ts";
 import type { ScanOptions } from "../core/view.ts";
+import { fromWire, runWire, type Wire } from "./wire.ts";
 
 export interface Env {
   SLATE_BUCKET: R2Bucket;
@@ -26,34 +35,23 @@ export interface Env {
   TEST_HOOKS?: string;
 }
 
-export interface RpcError {
-  code: string;
-  message: string;
-  status: number;
-  details?: string;
-}
-export type RpcResult<T> = { ok: true; value: T } | { ok: false; error: RpcError };
-
 export function configFromEnv(env: { SLATE_CONFIG?: string }, over: Partial<EngineConfig> = {}): EngineConfig {
   let fromEnv: Partial<EngineConfig> = {};
   if (env.SLATE_CONFIG) fromEnv = JSON.parse(env.SLATE_CONFIG);
   return { ...defaultConfig, ...fromEnv, ...over };
 }
 
-async function wrap<T>(f: () => Promise<T>): Promise<RpcResult<T>> {
-  try {
-    return { ok: true, value: await f() };
-  } catch (x) {
-    if (x instanceof SlateError) return { ok: false, error: { code: x.code, message: x.message, status: x.status, details: x.details === undefined ? undefined : JSON.stringify(x.details) } };
-    return { ok: false, error: { code: "Internal", message: String((x as Error)?.stack ?? x), status: 500 } };
-  }
-}
-
 /** Serializable fault rule (test hooks only). */
 export type WireFaultRule = Omit<FaultRule, "gate" | "onFire">;
 
+interface Incarnation {
+  engine: ShardEngine;
+  scope: Scope.Closeable;
+}
+
 export class ShardOwner extends DurableObject<Env> {
-  private engine: Promise<ShardEngine> | null = null;
+  private current: Incarnation | null = null;
+  private readonly opening = Semaphore.makeUnsafe(1);
   private shard: number | null = null;
   private readonly faults: FaultStore;
   private readonly store: CountingStore;
@@ -61,17 +59,18 @@ export class ShardOwner extends DurableObject<Env> {
   private clockOffset = 0;
   /** Instrumentation for cost reports. */
   private counters = { doRequests: 0, sqliteWrites: 0, alarmsSet: 0, alarmsRun: 0, incarnationsOpened: 0, dispatches: 0 };
+  /** In-memory copy of the armed alarm time; storage is written only when work becomes due earlier. */
+  private armedAt: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.faults = new FaultStore(new R2Store(env.SLATE_BUCKET));
-    this.store = new CountingStore(this.faults);
+    this.faults = faultStore(r2Store(env.SLATE_BUCKET));
+    this.store = countingStore(this.faults);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
   }
 
   private meta(k: string): string | undefined {
-    const rows = this.ctx.storage.sql.exec<{ v: string }>("SELECT v FROM meta WHERE k = ?", k).toArray();
-    return rows[0]?.v;
+    return this.ctx.storage.sql.exec<{ v: string }>("SELECT v FROM meta WHERE k = ?", k).toArray()[0]?.v;
   }
   private setMeta(k: string, v: string) {
     this.ctx.storage.sql.exec("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, v);
@@ -80,43 +79,58 @@ export class ShardOwner extends DurableObject<Env> {
 
   private now = () => Date.now() + this.clockOffset;
 
-  private async eng(shard: number): Promise<ShardEngine> {
-    this.counters.doRequests++;
-    if (this.shard === null) {
-      const bound = this.meta("shard");
-      if (bound === undefined) this.setMeta("shard", String(shard));
-      else if (Number(bound) !== shard) throw new SlateError("InvalidRequest", `object is bound to shard ${bound}, not ${shard}`, 400);
-      this.shard = shard;
-    } else if (this.shard !== shard) throw new SlateError("InvalidRequest", `object is bound to shard ${this.shard}`, 400);
-    if (this.engine) {
-      const e = await this.engine.catch(() => null);
-      if (e && !e.dead) return e;
-      this.engine = null; // dead or failed open: next incarnation recovers from R2
-    }
-    const hint = Number(this.meta("checkpointGen") ?? 0);
-    isolateCache.capacity = configFromEnv(this.env, this.configOverride).cacheBytes;
-    const p = ShardEngine.open({
-      store: this.store,
-      shard,
-      config: configFromEnv(this.env, this.configOverride),
-      clock: this.now,
-      checkpointHints: hint ? [hint] : [],
-      onCheckpoint: (gen) => this.setMeta("checkpointGen", String(gen)),
-      onDue: (at) => this.scheduleAt(at),
-      dispatch: async (msg) => {
-        this.counters.dispatches++;
-        await this.env.COMPACTION_QUEUE.send(msg);
-      },
+  /** Stop the current incarnation (its fibers are interrupted; R2 is the only authority). */
+  private retire(): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      const c = this.current;
+      this.current = null;
+      return c ? Scope.close(c.scope, Exit.void) : Effect.void;
     });
-    this.engine = p;
-    p.catch(() => {
-      if (this.engine === p) this.engine = null;
+  }
+
+  /** The live engine for `shard`, opening (recovering) a new incarnation when needed. */
+  private eng(shard: number): Effect.Effect<ShardEngine, SlateError> {
+    const self = this;
+    return Effect.gen(function* () {
+      self.counters.doRequests++;
+      if (self.shard === null) {
+        const bound = self.meta("shard");
+        if (bound === undefined) self.setMeta("shard", String(shard));
+        else if (Number(bound) !== shard) return yield* Effect.fail(err.invalid(`object is bound to shard ${bound}, not ${shard}`));
+        self.shard = shard;
+      } else if (self.shard !== shard) return yield* Effect.fail(err.invalid(`object is bound to shard ${self.shard}`));
+      if (self.current && !self.current.engine.dead) return self.current.engine;
+      return yield* self.opening.withPermits(1)(
+        Effect.gen(function* () {
+          if (self.current && !self.current.engine.dead) return self.current.engine;
+          yield* self.retire(); // dead or never opened: the next incarnation recovers from R2
+          const hint = Number(self.meta("checkpointGen") ?? 0);
+          const config = configFromEnv(self.env, self.configOverride);
+          isolateCache.capacity = config.cacheBytes;
+          const scope = yield* Scope.make();
+          const engine = yield* ShardEngine.open({
+            store: self.store,
+            shard,
+            config,
+            clock: self.now,
+            checkpointHints: hint ? [hint] : [],
+            onCheckpoint: (gen) => self.setMeta("checkpointGen", String(gen)),
+            onDue: (at) => self.scheduleAt(at),
+            dispatch: (msg) =>
+              Effect.tryPromise(() => self.env.COMPACTION_QUEUE.send(msg)).pipe(Effect.tap(() => Effect.sync(() => void self.counters.dispatches++))),
+          }).pipe(Scope.provide(scope), Effect.tapError(() => Scope.close(scope, Exit.void)));
+          self.current = { engine, scope };
+          self.counters.incarnationsOpened++;
+          self.armedAt = null; // unknown after a restart: re-arm on first due work
+          self.scheduleAt(engine.nextMaintenanceAt()); // a recovered hot tail still needs its idle flush
+          return engine;
+        }),
+      );
     });
-    const e = await p;
-    this.counters.incarnationsOpened++;
-    this.armedAt = null; // unknown after a restart: re-arm on first due work
-    this.scheduleAt(e.nextMaintenanceAt()); // a recovered hot tail still needs its idle flush
-    return e;
+  }
+
+  private with<A>(shard: number, f: (e: ShardEngine) => Effect.Effect<A, SlateError>): Promise<Wire<A>> {
+    return runWire(this.eng(shard).pipe(Effect.flatMap(f)));
   }
 
   override async alarm() {
@@ -127,64 +141,12 @@ export class ShardOwner extends DurableObject<Env> {
       if (bound === undefined) return;
       this.shard = Number(bound);
     }
-    const e = await this.eng(this.shard);
-    const r = await e.maintain();
+    const shard = this.shard;
+    const r = await Effect.runPromise(this.eng(shard).pipe(Effect.flatMap((e) => e.maintain())));
     // Sparse alarms: wake only when something is due (each setAlarm is a storage write).
     this.scheduleAt(r.nextAt);
   }
 
-  // ---------------- data plane ----------------
-  write(shard: number, ops: Op[], requestId?: string) {
-    return wrap(async () => {
-      return (await this.eng(shard)).write(ops, requestId ?? "");
-    });
-  }
-  get(shard: number, key: Uint8Array, minSeq?: number) {
-    return wrap(async () => (await this.eng(shard)).get(key, minSeq));
-  }
-  scan(shard: number, o: ScanOptions, minSeq?: number) {
-    return wrap(async () => (await this.eng(shard)).scan(o, minSeq));
-  }
-  createSnapshot(shard: number, ttlMs?: number, minSeq?: number) {
-    return wrap(async () => (await this.eng(shard)).createSnapshot(ttlMs, minSeq));
-  }
-  renewSnapshot(shard: number, id: string, ttlMs?: number) {
-    return wrap(async () => (await this.eng(shard)).renewSnapshot(id, ttlMs));
-  }
-  releaseSnapshot(shard: number, id: string) {
-    return wrap(async () => (await this.eng(shard)).releaseSnapshot(id));
-  }
-
-  // ---------------- control plane ----------------
-  status(shard: number) {
-    return wrap(async () => {
-      const e = await this.eng(shard);
-      return { ...e.status(), r2: this.store.counts, do: this.counters, doId: this.ctx.id.toString() };
-    });
-  }
-  resetCounters(shard: number) {
-    return wrap(async () => {
-      const e = await this.eng(shard);
-      this.store.reset();
-      for (const k of Object.keys(this.counters) as (keyof typeof this.counters)[]) this.counters[k] = 0;
-      e.resetMetrics();
-      return true;
-    });
-  }
-  flush(shard: number) {
-    return wrap(async () => (await this.eng(shard)).flush());
-  }
-  checkpoint(shard: number) {
-    return wrap(async () => (await this.eng(shard)).checkpointNow());
-  }
-  gc(shard: number) {
-    return wrap(async () => (await this.eng(shard)).gc());
-  }
-  maintain(shard: number) {
-    return wrap(async () => (await this.eng(shard)).maintain());
-  }
-  /** In-memory copy of the armed alarm time; storage is written only when work becomes due earlier. */
-  private armedAt: number | null = null;
   private scheduleAt(at: number | null) {
     if (at === null) return;
     const wall = Math.max(Date.now() + 20, at - this.clockOffset);
@@ -193,167 +155,235 @@ export class ShardOwner extends DurableObject<Env> {
     this.counters.alarmsSet++;
     void this.ctx.storage.setAlarm(wall);
   }
+
+  // ---------------- data plane ----------------
+  write(shard: number, ops: Op[], requestId?: string) {
+    return this.with(shard, (e) => e.write(ops, requestId ?? ""));
+  }
+  get(shard: number, key: Uint8Array, minSeq?: number) {
+    return this.with(shard, (e) => e.get(key, minSeq));
+  }
+  scan(shard: number, o: ScanOptions, minSeq?: number) {
+    return this.with(shard, (e) => e.scan(o, minSeq));
+  }
+  createSnapshot(shard: number, ttlMs?: number, minSeq?: number) {
+    return this.with(shard, (e) => e.createSnapshot(ttlMs, minSeq));
+  }
+  renewSnapshot(shard: number, id: string, ttlMs?: number) {
+    return this.with(shard, (e) => e.renewSnapshot(id, ttlMs));
+  }
+  releaseSnapshot(shard: number, id: string) {
+    return this.with(shard, (e) => e.releaseSnapshot(id));
+  }
+
+  // ---------------- control plane ----------------
+  status(shard: number) {
+    return this.with(shard, (e) => Effect.sync(() => ({ ...e.status(), r2: this.store.counts, do: this.counters, doId: this.ctx.id.toString() })));
+  }
+  resetCounters(shard: number) {
+    return this.with(shard, (e) =>
+      Effect.sync(() => {
+        this.store.reset();
+        for (const k of Object.keys(this.counters) as (keyof typeof this.counters)[]) this.counters[k] = 0;
+        e.resetMetrics();
+        return true;
+      }),
+    );
+  }
+  flush(shard: number) {
+    return this.with(shard, (e) => e.flush());
+  }
+  checkpoint(shard: number) {
+    return this.with(shard, (e) => e.checkpointNow());
+  }
+  gc(shard: number) {
+    return this.with(shard, (e) => e.gc());
+  }
+  maintain(shard: number) {
+    return this.with(shard, (e) => e.maintain());
+  }
   /** Plan (if due or forced) and dispatch a compaction job to the queue. */
   compact(shard: number, force = true) {
-    return wrap(async () => {
-      const e = await this.eng(shard);
-      const job = e.planCompaction(force) ?? e.activeJob();
-      if (!job) return { planned: false as const };
-      if (!job.dispatchedAt) {
-        await this.env.COMPACTION_QUEUE.send(ShardEngine.message(job));
-        this.counters.dispatches++;
-        job.dispatchedAt = this.now();
-      }
-      return { planned: true as const, jobId: job.jobId, message: ShardEngine.message(job) };
-    });
+    return this.with(shard, (e) =>
+      Effect.gen({ self: this }, function* () {
+        const job = e.planCompaction(force) ?? e.activeJob();
+        if (!job) return { planned: false as const };
+        if (!job.dispatchedAt) {
+          yield* Effect.tryPromise({ try: () => this.env.COMPACTION_QUEUE.send(ShardEngine.message(job)), catch: (x) => err.unavailable(`queue send failed: ${String(x)}`) });
+          this.counters.dispatches++;
+          job.dispatchedAt = this.now();
+        }
+        return { planned: true as const, jobId: job.jobId, message: ShardEngine.message(job) };
+      }),
+    );
   }
   /** Plan without dispatching (tests drive delivery explicitly). */
   planCompaction(shard: number, force = true) {
-    return wrap(async () => {
-      const e = await this.eng(shard);
-      const job = e.planCompaction(force);
-      return job ? ShardEngine.message(job) : null;
-    });
+    return this.with(shard, (e) =>
+      Effect.sync(() => {
+        const job = e.planCompaction(force);
+        return job ? ShardEngine.message(job) : null;
+      }),
+    );
   }
   registerAttempt(shard: number, jobId: string, token: string, attempt: string) {
-    return wrap(async () => (await this.eng(shard)).registerAttempt(jobId, token, attempt));
+    return this.with(shard, (e) => Effect.sync(() => e.registerAttempt(jobId, token, attempt)));
   }
   installCompaction(shard: number, jobId: string, token: string, attempt: string, outputs: SstRef[]) {
-    return wrap(async () => (await this.eng(shard)).installCompaction(jobId, token, attempt, outputs));
+    return this.with(shard, (e) => e.installCompaction(jobId, token, attempt, outputs));
   }
-
   reclaimHistory(shard: number) {
-    return wrap(async () => (await this.eng(shard)).reclaimHistory());
+    return this.with(shard, (e) => e.reclaimHistory());
   }
 
   // ---------------- reader leases ----------------
   acquireReadLease(shard: number, o: { ttlMs?: number; minSeq?: number; minGen?: number; shared?: boolean } = {}) {
-    return wrap(async () => (await this.eng(shard)).acquireReadLease(o));
+    return this.with(shard, (e) => e.acquireReadLease(o));
   }
   renewReadLease(shard: number, id: string, ttlMs?: number) {
-    return wrap(async () => (await this.eng(shard)).renewReadLease(id, ttlMs));
+    return this.with(shard, (e) => e.renewReadLease(id, ttlMs));
   }
   releaseReadLease(shard: number, id: string) {
-    return wrap(async () => (await this.eng(shard)).releaseReadLease(id));
+    return this.with(shard, (e) => e.releaseReadLease(id));
   }
 
   // ---------------- consumers / retention (generic; no consumer-specific logic here) ----------------
   registerCursor(shard: number, name: string, o: { from?: "now" | number; pinsChanges?: boolean; prefix?: Uint8Array } = {}) {
-    return wrap(async () => (await this.eng(shard)).registerCursor(name, o));
+    return this.with(shard, (e) => e.registerCursor(name, o));
   }
   dropCursor(shard: number, name: string) {
-    return wrap(async () => (await this.eng(shard)).dropCursor(name));
+    return this.with(shard, (e) => e.dropCursor(name));
   }
   consumerPlan(shard: number, name: string, maxSeqs?: number) {
-    return wrap(async () => (await this.eng(shard)).consumerPlan(name, maxSeqs));
+    return this.with(shard, (e) => e.consumerPlan(name, maxSeqs));
   }
   advanceCursor(shard: number, name: string, from: number, upTo: number, ref: string) {
-    return wrap(async () => (await this.eng(shard)).advanceCursor(name, from, upTo, ref));
+    return this.with(shard, (e) => e.advanceCursor(name, from, upTo, ref));
   }
   setRetentionPolicy(shard: number, p: { id: string; prefix: Uint8Array; cursor: string }) {
-    return wrap(async () => (await this.eng(shard)).setRetentionPolicy(p));
+    return this.with(shard, (e) => e.setRetentionPolicy(p));
   }
   dropRetentionPolicy(shard: number, id: string) {
-    return wrap(async () => (await this.eng(shard)).dropRetentionPolicy(id));
+    return this.with(shard, (e) => e.dropRetentionPolicy(id));
   }
   changesInOrder(shard: number, o: { from: number; to: number; prefix?: Uint8Array; maxVersions?: number }) {
-    return wrap(async () => (await this.eng(shard)).changesInOrder(o));
+    return this.with(shard, (e) => e.changesInOrder(o));
   }
   changes(shard: number, o: { from: number; to: number; limit?: number; after?: Uint8Array; prefix?: Uint8Array }) {
-    return wrap(async () => (await this.eng(shard)).changes(o));
+    return this.with(shard, (e) => e.changes(o));
   }
 
   // ---------------- test hooks (TEST_HOOKS=1 only) ----------------
-  private hooks() {
-    if (this.env.TEST_HOOKS !== "1") throw new SlateError("InvalidRequest", "test hooks disabled", 403);
+  private hook<A>(f: () => Effect.Effect<A, SlateError>): Promise<Wire<A>> {
+    return runWire(this.env.TEST_HOOKS === "1" ? Effect.suspend(f) : Effect.fail(err.invalid("test hooks disabled")));
   }
   testFaults(rules: WireFaultRule[]) {
-    return wrap(async () => {
-      this.hooks();
-      this.faults.clear();
-      for (const r of rules) this.faults.add(r);
-      return this.faults.rules.length;
-    });
+    return this.hook(() =>
+      Effect.sync(() => {
+        this.faults.clear();
+        for (const r of rules) this.faults.add(r);
+        return this.faults.rules.length;
+      }),
+    );
   }
   testFired() {
-    return wrap(async () => (this.hooks(), this.faults.fired));
+    return this.hook(() => Effect.sync(() => this.faults.fired));
   }
   testClock(offsetMs: number) {
-    return wrap(async () => {
-      this.hooks();
-      this.clockOffset = offsetMs;
-      return this.now();
-    });
+    return this.hook(() =>
+      Effect.sync(() => {
+        this.clockOffset = offsetMs;
+        return this.now();
+      }),
+    );
   }
-  /** Drop this incarnation's memory (as a crash would) and optionally change config for the next one. */
+  /** Drop this incarnation (as a crash would) and optionally change config for the next one. */
   testRestart(config?: Partial<EngineConfig>) {
-    return wrap(async () => {
-      this.hooks();
-      if (config) this.configOverride = config;
-      this.engine = null;
-      this.faults.clear();
-      return true;
-    });
+    return this.hook(() =>
+      Effect.gen({ self: this }, function* () {
+        if (config) this.configOverride = config;
+        yield* this.retire();
+        this.faults.clear();
+        return true;
+      }),
+    );
   }
   /** Erase ALL local DO state (SQLite + alarm) and abort the object. R2 is untouched. */
   async testEraseLocal() {
-    this.hooks();
+    if (this.env.TEST_HOOKS !== "1") throw new Error("test hooks disabled");
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
-    this.engine = null;
+    await Effect.runPromise(this.retire());
     this.shard = null;
     // Throwing from abort() is expected; the next request gets a fresh instance.
     this.ctx.abort("test: local state erased");
   }
   /** Local SQLite contents (to prove what is, and is not, kept locally). */
   testLocalState() {
-    return wrap(async () => {
-      this.hooks();
-      const tables = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name);
-      const meta = this.ctx.storage.sql.exec<{ k: string; v: string }>("SELECT k, v FROM meta").toArray();
-      return { tables, meta, engineLoaded: this.engine !== null, doId: this.ctx.id.toString() };
-    });
+    return this.hook(() =>
+      Effect.sync(() => {
+        const tables = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name);
+        const meta = this.ctx.storage.sql.exec<{ k: string; v: string }>("SELECT k, v FROM meta").toArray();
+        return { tables, meta, engineLoaded: this.current !== null, doId: this.ctx.id.toString() };
+      }),
+    );
   }
-}
-
-/** Per-isolate counters for compaction workers (reported by GET /admin/reader). */
-export const compactionCounters = { store: null as CountingStore | null, jobs: 0, retries: 0 };
-
-/** Queue consumer for compaction jobs. Delivery may repeat; jobs are idempotent. */
-export async function consumeCompactions(batch: MessageBatch<CompactionMessage>, env: Env) {
-  const store = (compactionCounters.store ??= new CountingStore(new R2Store(env.SLATE_BUCKET)));
-  for (const m of batch.messages) {
-    const msg = m.body;
-    const stub = env.SHARD.get(env.SHARD.idFromName(`shard-${msg.shard}`));
-    const unwrap = async <T>(p: Promise<RpcResult<T>>): Promise<T> => {
-      const r = await p;
-      if (!r.ok) throw new Error(`${r.error.code}: ${r.error.message}`);
-      return r.value;
-    };
-    try {
-      const out = await runCompaction(store, msg, {
-        register: (j, t, a) => unwrap(stub.registerAttempt(msg.shard, j, t, a)) as Promise<{ ok: true } | { ok: false; reason: string }>,
-        install: (j, t, a, o) => unwrap(stub.installCompaction(msg.shard, j, t, a, o)),
-      });
-      console.log(JSON.stringify({ event: "compaction", shard: msg.shard, jobId: msg.jobId, attempt: out.attempt, result: out.result, inputRecords: out.inputRecords, outputRecords: out.outputRecords }));
-      compactionCounters.jobs++;
-      m.ack();
-    } catch (x) {
-      compactionCounters.retries++;
-      console.log(JSON.stringify({ event: "compaction-retry", jobId: msg.jobId, error: String(x) }));
-      m.retry();
-    }
-  }
-}
-
-/** Unwrap an RpcResult, rethrowing the owner's error as a SlateError. */
-export async function unwrapRpc<T>(p: Promise<RpcResult<T>>): Promise<T> {
-  const r = await p;
-  if (r.ok) return r.value;
-  throw new SlateError(r.error.code as never, r.error.message, r.error.status, r.error.details);
 }
 
 /** Stub for a shard's owner object. */
 export function shardStub(env: Pick<Env, "SHARD">, shard: number) {
   return env.SHARD.get(env.SHARD.idFromName(`shard-${shard}`));
 }
+
+type Owner = ReturnType<typeof shardStub>;
+type Unwire<P> = P extends Promise<Wire<infer A>> ? A : never;
+/** A shard owner's RPC methods as typed Effects (`client.write(ops)` → Effect<WriteReceipt, SlateError>). */
+export type ShardClient = {
+  [K in keyof ShardOwner as ShardOwner[K] extends (shard: number, ...a: never[]) => Promise<Wire<unknown>> ? K : never]: ShardOwner[K] extends (shard: number, ...a: infer P) => Promise<Wire<unknown>>
+    ? (...a: P) => Effect.Effect<Unwire<ReturnType<ShardOwner[K]>>, SlateError>
+    : never;
+};
+
+/** Typed Effect client for one shard's owner (the shard argument is bound). */
+export function shardClient(env: Pick<Env, "SHARD">, shard: number): ShardClient {
+  const stub = shardStub(env, shard) as unknown as Record<string, (...a: unknown[]) => Promise<Wire<unknown>>>;
+  return new Proxy({} as ShardClient, {
+    get: (_t, name: string) =>
+      (...a: unknown[]) =>
+        fromWire(() => stub[name]!(shard, ...a)),
+  });
+}
+
+/** Unwrap a raw DO RPC reply (prefer `shardClient`). */
+export const unwrapRpc = <A>(p: Promise<Wire<A>>): Effect.Effect<A, SlateError> => fromWire(() => p);
+
+/** Per-isolate counters for compaction workers (reported by GET /admin/reader). */
+export const compactionCounters = { store: null as CountingStore | null, jobs: 0, retries: 0 };
+
+/** Queue consumer for compaction jobs. Delivery may repeat; jobs are idempotent. */
+export const consumeCompactions = (batch: MessageBatch<CompactionMessage>, env: Env): Effect.Effect<void> =>
+  Effect.forEach(
+    batch.messages,
+    (m) =>
+      Effect.gen(function* () {
+        const store = (compactionCounters.store ??= countingStore(r2Store(env.SLATE_BUCKET)));
+        const msg = m.body;
+        const owner = shardClient(env, msg.shard);
+        const out = yield* Effect.exit(
+          runCompaction(store, msg, {
+            register: (j, t, a) => owner.registerAttempt(j, t, a),
+            install: (j, t, a, o) => owner.installCompaction(j, t, a, o),
+          }),
+        );
+        if (Exit.isSuccess(out)) {
+          yield* Effect.logInfo("compaction", { shard: msg.shard, jobId: msg.jobId, attempt: out.value.attempt, result: out.value.result, inputRecords: out.value.inputRecords, outputRecords: out.value.outputRecords });
+          compactionCounters.jobs++;
+          m.ack();
+        } else {
+          compactionCounters.retries++;
+          yield* Effect.logWarning("compaction-retry", { jobId: msg.jobId, cause: String(out.cause) });
+          m.retry();
+        }
+      }),
+    { discard: true },
+  );
