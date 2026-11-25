@@ -11,13 +11,13 @@
     "max": "node --import tsx rivet-max.ts"
   },
   "dependencies": {
-    "@slate/lsm-r2-db": "workspace:*"
+    "@slate/lsm-r2-db": "workspace:*",
+    "effect": "4.1.4"
   },
   "devDependencies": {
     "@alchemy.run/rivet": "2.0.0-beta.87",
     "@alchemy.run/docker": "2.0.0-beta.87",
     "alchemy": "2.0.0-beta.87",
-    "effect": "4.1.4",
     "@effect/platform-node": "4.1.4"
   }
 }

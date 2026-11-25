@@ -27,7 +27,8 @@
     "compute:test": "cd compute && PATH=$HOME/.cargo/bin:$PATH cargo test --release"
   },
   "dependencies": {
-    "@slate/lsm-r2-db": "workspace:*"
+    "@slate/lsm-r2-db": "workspace:*",
+    "effect": "4.1.4"
   },
   "devDependencies": {
     "@duckdb/node-api": "1.5.6-r.2"
