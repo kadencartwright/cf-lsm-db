@@ -29,7 +29,7 @@ const pkgs = {
 /** Public entry points per package (anything else is a deep import). */
 const publicEntries: Record<string, string[]> = {
   "@slate/lsm-r2-db": ["", "/cloudflare", "/cloudflare/worker", "/testing", "/dev-tools", "/adapters/s3", "/adapters/r2", "/adapters/memory"],
-  "@slate/lake-iceberg": ["", "/catalog", "/catalog/worker", "/catalog/server", "/parquet-wasm", "/parquet.wasm", "/export"],
+  "@slate/lake-iceberg": ["", "/catalog", "/catalog/worker", "/catalog/server", "/parquet-wasm", "/parquet.wasm", "/export", "/compute", "/compute/container"],
 };
 
 function* walk(dir: string): Generator<string> {

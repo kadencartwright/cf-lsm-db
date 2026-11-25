@@ -5,7 +5,7 @@ A local-only research workspace with three distinct layers:
 | module | what it is | depends on |
 |---|---|---|
 | [`packages/lsm-r2-db`](packages/lsm-r2-db) (`@slate/lsm-r2-db`) | **The database.** An application-agnostic, SlateDB-style ordered KV LSM whose only durable authority is an object store with create-if-absent (R2, S3, or memory). Single-writer shards, atomic idempotent batches, MVCC snapshots, lease-protected R2-direct readers, compaction, GC, fenced metadata-history reclamation, consumer cursors and opt-in retention. Adapters: R2, S3, memory. Hosts: Cloudflare (Durable Objects + Queues) and an in-process `Database`. | nothing in this repo |
-| [`packages/lake-iceberg`](packages/lake-iceberg) (`@slate/lake-iceberg`) | **Generic Apache Iceberg facilities.** A hand-rolled REST catalog (pointer chains in object storage; Worker/DO and Node hosts; OAuth2, revocation, namespace scopes, explicit credential issuers), Parquet writers (TypeScript and Rust→wasm), Avro manifests, an appender with rewrite (compaction) commits, snapshot expiry and file cleanup, and a generic DB-cursor → Iceberg exporter. | `@slate/lsm-r2-db` public API |
+| [`packages/lake-iceberg`](packages/lake-iceberg) (`@slate/lake-iceberg`) | **Generic Apache Iceberg facilities.** A hand-rolled REST catalog (pointer chains in object storage; Worker/DO and Node hosts; OAuth2, revocation, namespace scopes, explicit credential issuers), Parquet writers (TypeScript and Rust→wasm), Avro manifests, an appender with rewrite (compaction) commits, snapshot expiry and file cleanup, a generic DB-cursor → Iceberg exporter, and **lake-compute**: a Rust gRPC container (DataFusion + arrow-rs) for Parquet rewrite and SQL, with a gRPC-web TS client and a container-backed DO + R2 gateway ([docs/lake-compute.md](docs/lake-compute.md)). | `@slate/lsm-r2-db` public API |
 | [`apps/product-analytics-poc`](apps/product-analytics-poc) (`@slate/product-analytics-poc`) | **A PostHog-style proof of concept** on top of both: event capture, continuous export coordinator, fresh queries (Iceberg ∪ DB tail), identity merges, tail eviction policy, layout/compaction benchmarks. Not a PostHog replacement; no UI. | both packages |
 | [`hosts/rivet`](hosts/rivet) (optional) | The same engine hosted as Rivet actors on a local Docker swarm with RustFS (S3). | `@slate/lsm-r2-db` |
 
@@ -54,6 +54,9 @@ pnpm install --frozen-lockfile
 | `… lake e2e [n]` / `bulk <table> <n>` / `query <table>` / `layout [n] [batch]` | zero-Python data path on RustFS; `layout` = small-file export layout → clustered compaction → maintenance, with before/after query bytes and requests |
 | `… parquet-bench` | TS vs Rust→wasm Parquet writers |
 | **lake** (`pnpm --filter @slate/lake-iceberg …`) `wasm:build` | rebuild the Rust→wasm Parquet writer |
+| `… compute:test` / `compute:image` | Rust lake-compute tests (incl. native gRPC) / build its Docker image |
+| `… test:container` | opt-in: lake-compute as a container-backed DO under Miniflare (currently blocked locally, see docs/lake-compute.md) |
+| `pnpm --filter @slate/product-analytics-poc stack compute-up` then `… lake compute-layout [n]` | run the container (2 vCPU / 8 GiB) and compare Node vs Rust compaction and DuckDB vs DataFusion queries |
 | **rivet** (`pnpm --filter @slate/lsm-r2-db-rivet-host …`) `up` / `bench` / `max` / `down` | optional Rivet host |
 
 ## Public engine API (summary)
@@ -108,7 +111,8 @@ refused). `/test/…` hooks additionally require `TEST_HOOKS=1`.
 packages/lsm-r2-db/    src/core (engine), src/adapters (r2, s3, memory), src/cloudflare (ShardOwner, API, auth),
                        src/database.ts, src/client.ts, alchemy.run.ts (engine-only stack), examples/, scripts/, test/
 packages/lake-iceberg/ src/catalog (core, worker, server, credentials, config), iceberg.ts, export.ts, parquet*.ts,
-                       avro.ts, rest.ts, wasm-parquet-writer/ (Rust), test/
+                       avro.ts, rest.ts, compute.ts (gRPC-web client), compute-container.ts (DO + R2 gateway),
+                       wasm-parquet-writer/ (Rust), compute/ (Rust gRPC service, Dockerfile), test/
 apps/product-analytics-poc/  src (schema, events, exporter, coordinator, fresh-query, identity, worker),
                        alchemy.run.ts (analytics stack), scripts (demo, lake, analytics, parquet-bench), py/ (interop only), test/
 hosts/rivet/           optional Rivet + RustFS host

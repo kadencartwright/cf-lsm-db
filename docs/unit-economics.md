@@ -36,6 +36,8 @@ two to three orders of magnitude below PostHog's per-event list prices.
 Whether the margin is real depends on what is not modelled here: compute, query
 fan-out, operations, and the real R2 latency effect on DO duration.
 
+Compaction in the Rust lake-compute container ([lake-compute.md](lake-compute.md)) takes 30.5 s on 2 vCPU for the 10M events, against 142 s in Node on 16 cores, with the same PUT count. At Containers pricing that would be about 1 vCPU-minute per 10M events. This is not priced here.
+
 ## Queries (layout matters more than anything else)
 
 These runs used the same 10M events and the same four PostHog-style queries.

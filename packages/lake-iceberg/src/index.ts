@@ -9,3 +9,4 @@ export { RestCatalogClient } from "./rest.ts";
 export { writeParquet, setGzip, columnStats, type CellValue, type ColumnSpec, type ColumnType, type ParquetWriterFn } from "./parquet.ts";
 export { readAvroFile, writeAvroFile } from "./avro.ts";
 export { exportOnce, shardWatermark, type CursorPort, type ExportOptions, type ExportResult } from "./export.ts";
+export { ComputeError, LakeComputeClient, type ComputeDataFile, type QuerySource, type RewriteRequest } from "./compute.ts";

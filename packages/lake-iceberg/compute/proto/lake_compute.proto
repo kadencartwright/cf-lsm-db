@@ -1,0 +1,93 @@
+// Generic lake compute service: data-heavy Iceberg work that cannot run in a
+// Worker (sorting/rewriting Parquet, SQL over Parquet + in-memory rows).
+// It knows nothing about analytics: callers pass Iceberg schemas, file lists
+// and SQL. Metadata (manifests, catalog commits) stays with the caller.
+syntax = "proto3";
+package slate.lake.compute.v1;
+
+service LakeCompute {
+  // Read Parquet files, sort, and write right-sized Parquet files (Iceberg field ids,
+  // zstd) with per-file Iceberg column metrics. Does NOT commit anything.
+  rpc Rewrite(RewriteRequest) returns (RewriteResponse);
+  // Run SQL over named sources (Parquet files and/or NDJSON rows). Streams result rows.
+  rpc Query(QueryRequest) returns (stream QueryChunk);
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+message RewriteRequest {
+  repeated string input_paths = 1;   // s3://bucket/key
+  string output_dir = 2;             // s3://bucket/prefix (files are written as <output_dir>/<uuid>.parquet)
+  string iceberg_schema_json = 3;    // Iceberg schema (struct with fields[id,name,required,type])
+  repeated string sort_by = 4;       // column names, ascending, nulls first
+  uint32 row_group_rows = 5;         // default 16384
+  uint64 max_rows_per_file = 6;      // default 1,000,000
+  int32 zstd_level = 7;              // default 3
+  repeated uint64 input_sizes = 8;   // optional, parallel to input_paths (from Iceberg manifests): skips HEADs
+}
+
+message ColumnMetrics {
+  int32 field_id = 1;
+  uint64 size = 2;                   // compressed bytes in this file
+  uint64 values = 3;                 // includes nulls
+  uint64 nulls = 4;
+  optional bytes lower = 5;          // Iceberg single-value serialization
+  optional bytes upper = 6;
+}
+
+message DataFile {
+  string path = 1;
+  uint64 bytes = 2;
+  uint64 records = 3;
+  repeated ColumnMetrics columns = 4;
+  repeated int64 split_offsets = 5;
+}
+
+message IoStats {
+  uint64 get_requests = 1;
+  uint64 get_bytes = 2;
+  uint64 put_requests = 3;
+  uint64 put_bytes = 4;
+  uint64 list_requests = 5;
+  uint64 head_requests = 6;
+}
+
+message RewriteResponse {
+  repeated DataFile files = 1;
+  uint64 rows_in = 2;
+  uint64 rows_out = 3;
+  IoStats io = 4;
+  double ms = 5;
+}
+
+message Source {
+  string name = 1;                   // registered as a table with this name
+  string iceberg_schema_json = 2;    // the source's columns (Parquet columns are cast to it)
+  repeated string parquet_paths = 3; // s3://bucket/key
+  bytes ndjson = 4;                  // rows as JSON objects, Iceberg units (timestamptz = microseconds)
+  repeated uint64 parquet_sizes = 5; // optional, parallel to parquet_paths (from Iceberg manifests): skips HEADs
+}
+
+message QueryRequest {
+  string sql = 1;
+  repeated Source sources = 2;
+}
+
+message QueryStats {
+  uint64 rows = 1;
+  IoStats io = 2;
+  double ms = 3;
+  uint64 row_groups_pruned = 4;
+  uint64 row_groups_matched = 5;
+}
+
+message QueryChunk {
+  repeated string columns = 1;       // first chunk only
+  bytes ndjson = 2;                  // result rows as JSON objects
+  QueryStats stats = 3;              // last chunk only
+}
+
+message HealthRequest {}
+message HealthResponse {
+  string version = 1;
+  string engine = 2;
+}

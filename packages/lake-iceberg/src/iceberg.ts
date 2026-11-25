@@ -16,6 +16,7 @@ import { type ObjectStore, randomId } from "@slate/lsm-r2-db";
 import { readAvroFile, writeAvroFile } from "./avro.ts";
 import { type CellValue, type ColumnSpec, type ColumnType, type ParquetWriterFn, writeParquet } from "./parquet.ts";
 import type { RestCatalogClient } from "./rest.ts";
+import type { ComputeDataFile } from "./compute.ts";
 
 type Json = any;
 
@@ -123,6 +124,19 @@ const int4 = (n: number) => {
   dv.setInt32(0, n, true);
   return new Uint8Array(dv.buffer);
 };
+
+/** Schema, partition spec, writer columns and partition fields of the table's current layout. */
+function tableLayout(md: Json) {
+  const schema = md.schemas.find((s: Json) => s["schema-id"] === md["current-schema-id"]);
+  const spec = md["partition-specs"].find((s: Json) => s["spec-id"] === md["default-spec-id"]);
+  const cols: ColumnSpec[] = schema.fields.map((f: Json) => ({ name: f.name, type: columnType(f.type), required: !!f.required, fieldId: f.id }));
+  const pfields = spec.fields.map((f: Json) => {
+    const src = schema.fields.find((x: Json) => x.id === f["source-id"]);
+    if (f.transform !== "day" && f.transform !== "identity") throw new Error(`unsupported partition transform ${f.transform}`);
+    return { name: f.name, fieldId: f["field-id"], transform: f.transform, src: cols.find((c) => c.fieldId === src.id)!, type: f.transform === "day" ? "int" : src.type === "string" ? "string" : src.type === "long" ? "long" : "int" };
+  });
+  return { schema, spec, cols, pfields };
+}
 
 export interface AppendOptions {
   /** e.g. { "slate.shard": "0", "slate.seq_from": "1", "slate.seq_to": "50" } */
@@ -264,19 +278,12 @@ export class IcebergAppender {
 
   /** Write partitioned, sorted Parquet data files and one ADDED manifest for them. */
   async writeFiles(md: Json, columns: Record<string, CellValue[]>, o: Omit<AppendOptions, "snapshotProperties"> = {}) {
-    const schema = md.schemas.find((s: Json) => s["schema-id"] === md["current-schema-id"]);
-    const spec = md["partition-specs"].find((s: Json) => s["spec-id"] === md["default-spec-id"]);
-    const cols: ColumnSpec[] = schema.fields.map((f: Json) => ({ name: f.name, type: columnType(f.type), required: !!f.required, fieldId: f.id }));
+    const { schema, spec, cols, pfields } = tableLayout(md);
     const rows = columns[cols[0]!.name]!.length;
     for (const c of cols) if ((columns[c.name] ?? []).length !== rows && !(columns[c.name] === undefined && !c.required)) throw new Error(`column ${c.name} has ${columns[c.name]?.length} values, expected ${rows}`);
     const get = (c: ColumnSpec, i: number) => columns[c.name]?.[i] ?? null;
 
     // ---- partition (identity / day transforms) ----
-    const pfields = spec.fields.map((f: Json) => {
-      const src = schema.fields.find((x: Json) => x.id === f["source-id"]);
-      if (f.transform !== "day" && f.transform !== "identity") throw new Error(`unsupported partition transform ${f.transform}`);
-      return { name: f.name, fieldId: f["field-id"], transform: f.transform, src: cols.find((c) => c.fieldId === src.id)!, type: f.transform === "day" ? "int" : src.type === "string" ? "string" : src.type === "long" ? "long" : "int" };
-    });
     const partValue = (i: number) =>
       pfields.map((p: Json) => {
         const v = get(p.src, i);
@@ -347,6 +354,36 @@ export class IcebergAppender {
       }
     }
 
+    const m = await this.writeAddedManifest(md, entries);
+    return { entries, bytesTotal, groups, schema, spec, pfields, ...m };
+  }
+
+  /**
+   * Data-file entries for files written elsewhere (e.g. by slate-lake-compute):
+   * all files belong to one partition (`partition`, keyed by partition field name).
+   */
+  async manifestForFiles(md: Json, files: ComputeDataFile[], partition: Record<string, unknown>) {
+    const { schema, spec, pfields } = tableLayout(md);
+    const kv = (pick: (c: ComputeDataFile["columns"][number]) => unknown) => (f: ComputeDataFile) =>
+      f.columns.map((c) => ({ key: c.fieldId, value: pick(c) })).filter((e) => e.value !== null && e.value !== undefined);
+    for (const f of files) if (!f.path.startsWith(`${md.location}/data/`)) throw new Error(`file ${f.path} is outside the table's data location`);
+    const entries: Json[] = files.map((f) => ({
+      status: 1, snapshot_id: null, sequence_number: null, file_sequence_number: null,
+      data_file: {
+        content: 0, file_path: f.path, file_format: "PARQUET",
+        partition: Object.fromEntries(pfields.map((p: Json) => [p.name, partition[p.name] ?? null])),
+        record_count: f.records, file_size_in_bytes: f.bytes,
+        column_sizes: kv((c) => (c.size > 0 ? c.size : null))(f), value_counts: kv((c) => c.values)(f), null_value_counts: kv((c) => c.nulls)(f), nan_value_counts: null,
+        lower_bounds: kv((c) => c.lower)(f), upper_bounds: kv((c) => c.upper)(f),
+        key_metadata: null, split_offsets: f.splitOffsets.length ? f.splitOffsets : null, equality_ids: null, sort_order_id: null,
+      },
+    }));
+    const m = await this.writeAddedManifest(md, entries);
+    return { entries, bytesTotal: files.reduce((a, f) => a + f.bytes, 0), schema, spec, pfields, ...m };
+  }
+
+  private async writeAddedManifest(md: Json, entries: Json[]) {
+    const { schema, spec, pfields } = tableLayout(md);
     // ---- manifest (entries inherit snapshot id + sequence number) ----
     const manifestPath = `${md.location}/metadata/${crypto.randomUUID()}-m0.avro`;
     const partitionSchema = pfields.map((p: Json) => ({ name: p.name, fieldId: p.fieldId, type: p.type }));
@@ -367,7 +404,7 @@ export class IcebergAppender {
     });
     const rowsAdded = entries.reduce((a, e) => a + e.data_file.record_count, 0);
 
-    return { entries, bytesTotal, groups, schema, spec, pfields, manifestPath, manifest, pSummary, rowsAdded };
+    return { manifestPath, manifest, pSummary, rowsAdded };
   }
 
   /** Live data files of the current snapshot (path, partition, counts), from its manifests. */
@@ -401,10 +438,14 @@ export class IcebergAppender {
    * manifest list and retry; a concurrent rewrite of the same files aborts.
    * Old files are NOT deleted here: snapshot expiry + removeUnreachableFiles do that.
    */
-  async rewrite(removePaths: string[], columns: Record<string, CellValue[]>, o: Omit<AppendOptions, "snapshotProperties"> = {}): Promise<AppendResult & { removed: number }> {
+  async rewrite(
+    removePaths: string[],
+    input: Record<string, CellValue[]> | { prebuilt: ComputeDataFile[]; partition: Record<string, unknown> },
+    o: Omit<AppendOptions, "snapshotProperties"> = {},
+  ): Promise<AppendResult & { removed: number }> {
     const t0 = Date.now();
     let md = (await this.catalog.loadTable(this.ns, this.table))!.metadata;
-    const w = await this.writeFiles(md, columns, o);
+    const w = "prebuilt" in input && Array.isArray(input.prebuilt) ? await this.manifestForFiles(md, input.prebuilt as ComputeDataFile[], input.partition as Record<string, unknown>) : await this.writeFiles(md, input as Record<string, CellValue[]>, o);
     const created: string[] = [w.manifestPath, ...w.entries.map((e) => e.data_file.file_path)];
     const remove = new Set(removePaths);
     for (let attempt = 1; attempt <= (o.maxAttempts ?? 10); attempt++) {

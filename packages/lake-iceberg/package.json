@@ -11,14 +11,20 @@
     "./catalog/server": "./src/catalog/server.ts",
     "./parquet-wasm": "./src/parquet-wasm.ts",
     "./parquet.wasm": "./src/parquet.wasm",
-    "./export": "./src/export.ts"
+    "./export": "./src/export.ts",
+    "./compute": "./src/compute.ts",
+    "./compute/container": "./src/compute-container.ts"
   },
   "scripts": {
     "test": "pnpm test:unit && pnpm test:workers",
     "test:unit": "vitest run -c vitest.node.config.ts",
     "test:workers": "vitest run -c vitest.config.ts",
     "wasm:build": "cd wasm-parquet-writer && PATH=$HOME/.cargo/bin:$PATH CC_wasm32_unknown_unknown=clang AR_wasm32_unknown_unknown=llvm-ar-21 cargo build --release --target wasm32-unknown-unknown && wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals target/wasm32-unknown-unknown/release/slate_parquet_wasm.wasm -o ../src/parquet.wasm",
-    "catalog": "node --import tsx src/catalog/server.ts"
+    "catalog": "node --import tsx src/catalog/server.ts",
+    "compute:build": "cd compute && PATH=$HOME/.cargo/bin:$PATH cargo build --release",
+    "compute:image": "docker build -t slate-lake-compute:local compute",
+    "test:container": "vitest run -c vitest.container.config.ts",
+    "compute:test": "cd compute && PATH=$HOME/.cargo/bin:$PATH cargo test --release"
   },
   "dependencies": {
     "@slate/lsm-r2-db": "workspace:*"

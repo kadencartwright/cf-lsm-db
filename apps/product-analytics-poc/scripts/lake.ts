@@ -7,12 +7,15 @@
  *   pnpm lake e2e [n=1000000]     ingest → flush → racing exactly-once exports → verify → KV baseline → queries
  *   pnpm lake bulk <table> <n>    bulk-generate n events into a new table with the TS appender
  *   pnpm lake query <table>       DuckDB queries, counting S3 bytes/requests through a proxy
+ *   pnpm lake compute-layout [n]  Node vs Rust (lake-compute container, gRPC) compaction and DuckDB vs DataFusion
+ *                                 queries on identical export-shaped tables (needs `pnpm stack compute-up`)
  */
 import { createServer, request as httpRequest, Agent } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { IcebergAppender, type ParquetWriterFn, RestCatalogClient } from "@slate/lake-iceberg";
+import { LakeComputeClient } from "@slate/lake-iceberg/compute";
 import { WasmParquet, wasmWriter } from "@slate/lake-iceberg/parquet-wasm";
 import { CountingStore, defaultConfig, fromUtf8, type Op, ShardEngine, shardFor, utf8 } from "@slate/lsm-r2-db";
 import { S3Store } from "@slate/lsm-r2-db/adapters/s3";
@@ -68,6 +71,11 @@ async function duck(): Promise<{ c: DuckDBConnection; stats: { requests: number;
   return { c, stats, close: () => srv.close() };
 }
 const rowsOf = async (c: DuckDBConnection, sql: string) => (await c.runAndReadAll(sql)).getRows();
+/** Engine-neutral result form: numbers as numbers, timestamps as their UTC day, rows sorted (ties in ORDER BY may differ). */
+function normalizeRows(rows: unknown[][]): string {
+  const cell = (v: unknown) => (typeof v === "bigint" || typeof v === "number" ? Number(v) : v === null || v === undefined ? null : /^\d{4}-\d{2}-\d{2}[ T]/.test(String(v)) ? String(v).slice(0, 10) : String(v));
+  return JSON.stringify(rows.map((r) => r.map(cell)).map((r) => JSON.stringify(r)).sort());
+}
 
 async function query(table: string, label = `query_${table}`) {
   const { c, stats, close } = await duck();
@@ -97,7 +105,7 @@ async function query(table: string, label = `query_${table}`) {
         res = await rowsOf(c, sql.replaceAll("$team", String(team)));
         runs.push({ ms: +(performance.now() - t0).toFixed(1), s3Bytes: stats.bytes - b0, s3Requests: stats.requests - r0 });
       }
-      out.push({ team: label, teamEvents: Number(tev), query: qn, runs, resultRows: res.length });
+      out.push({ team: label, teamId: Number(team), teamEvents: Number(tev), query: qn, runs, resultRows: res.length, result: normalizeRows(res as unknown[][]) });
       console.error(`${label.padEnd(6)} ${qn.padEnd(30)} team=${tev} cold=${runs[0]!.ms}ms/${(runs[0]!.s3Bytes / 2 ** 20).toFixed(2)}MiB/${runs[0]!.s3Requests}req warm=${Math.min(...runs.slice(1).map((r) => r.ms))}ms`);
     }
   close();
@@ -249,12 +257,12 @@ async function tableSize(table: string) {
   } while (cursor);
   return size;
 }
-async function layout(n: number, batch: number) {
-  const table = `layout_${Date.now().toString(36)}`;
+/** BEFORE state: what continuous export produces — one append per export batch, each split by day. */
+async function exportShaped(n: number, batch: number, prefix = "layout") {
+  const table = `${prefix}_${Date.now().toString(36)}`;
   await createEventsTable(table);
   const writes = new CountingStore(s3("warehouse"));
   const app = new IcebergAppender(writes, keyFor, exporterCatalog(), "analytics", table);
-  // BEFORE: what continuous export produces — one append per export batch, each split by day.
   const t0 = performance.now();
   const gen = events(n, 42);
   let done = 0;
@@ -266,29 +274,39 @@ async function layout(n: number, batch: number) {
     await app.append(toColumns(rows), { sortBy: EVENTS_SORT, writer: WRITER, rowGroupRows: 16_384, snapshotProperties: { "slate.shard": "0", "slate.seq_from": String(done + 1), "slate.seq_to": String(done + m) } });
     done += m;
     appends++;
-    if (appends % 10 === 0) console.error(JSON.stringify({ written: done, s: +((performance.now() - t0) / 1000).toFixed(1) }));
+    if (appends % 10 === 0) console.error(JSON.stringify({ table, written: done, s: +((performance.now() - t0) / 1000).toFixed(1) }));
   }
   const before = { appends, seconds: +((performance.now() - t0) / 1000).toFixed(1), size: await tableSize(table), writeRequests: { ...writes.counts } };
-  console.error("before", JSON.stringify(before));
-  const qBefore = await query(table, `layout_before_${table}`);
-  // COMPACT: per day partition, DuckDB reads the day's files, our writer emits team-clustered
-  // files (sorted by team_id, timestamp; ≤ 100k rows/file; 16k-row row groups); one replace commit per day.
+  console.error("before", table, JSON.stringify(before));
   writes.reset();
-  const t1 = performance.now();
+  return { table, app, writes, before };
+}
+
+/** Live data files grouped by partition (one rewrite per day). */
+async function filesByDay(app: IcebergAppender, table: string) {
   const md = (await exporterCatalog().loadTable("analytics", table))!.metadata;
-  const live = await app.liveFiles(md);
-  const byDay = new Map<string, string[]>();
-  for (const f of live) {
+  const byDay = new Map<string, { partition: Record<string, unknown>; paths: string[]; sizes: number[] }>();
+  for (const f of await app.liveFiles(md)) {
     const k = JSON.stringify(f.partition);
-    byDay.set(k, [...(byDay.get(k) ?? []), f.path]);
+    const g = byDay.get(k) ?? { partition: f.partition, paths: [], sizes: [] };
+    g.paths.push(f.path);
+    g.sizes.push(f.bytes);
+    byDay.set(k, g);
   }
+  return { md, byDay };
+}
+
+/** COMPACT (Node): DuckDB reads + sorts the day's files, the wasm writer emits team-clustered files, TS commits. */
+async function compactNode(table: string, app: IcebergAppender, writes: CountingStore) {
+  const t1 = performance.now();
+  const { byDay } = await filesByDay(app, table);
   const db = await DuckDBInstance.create(":memory:", { threads: "8" });
   const c = await db.connect();
   await c.run("LOAD httpfs;");
   await c.run(`CREATE SECRET s3 (TYPE S3, KEY_ID 'slatelocal', SECRET 'slatelocalsecret', ENDPOINT '127.0.0.1:${S3_PORT}', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1')`);
   let compactRead = 0;
   let commits = 0;
-  for (const [, paths] of byDay) {
+  for (const [, { paths }] of byDay) {
     const rows = (await c.runAndReadAll(`SELECT uuid, team_id, event, distinct_id, epoch_us(timestamp), session_id, browser, os, country, current_url, properties, _shard, _seq FROM read_parquet([${paths.map((p) => `'${p}'`).join(",")}]) ORDER BY team_id, timestamp`)).getRows();
     compactRead += rows.length;
     const names = ["uuid", "team_id", "event", "distinct_id", "timestamp", "session_id", "browser", "os", "country", "current_url", "properties", "_shard", "_seq"];
@@ -297,10 +315,60 @@ async function layout(n: number, batch: number) {
     await app.rewrite(paths, cols, { sortBy: EVENTS_SORT, writer: WRITER, rowGroupRows: 16_384, maxRowsPerFile: 100_000 });
     commits++;
   }
-  const compaction = { days: byDay.size, rowsRewritten: compactRead, commits, seconds: +((performance.now() - t1) / 1000).toFixed(1), writeRequests: { ...writes.counts }, sizeBeforeCleanup: await tableSize(table) };
-  console.error("compaction", JSON.stringify(compaction));
-  const qAfter = await query(table, `layout_after_${table}`);
-  // MAINTENANCE: expire the pre-compaction snapshots, then delete unreachable files + orphan metadata.
+  const compaction = { engine: "Node: DuckDB read+sort, Rust→wasm writer, TS commit", days: byDay.size, rowsRewritten: compactRead, commits, seconds: +((performance.now() - t1) / 1000).toFixed(1), writeRequests: { ...writes.counts }, sizeBeforeCleanup: await tableSize(table) };
+  console.error("compaction (node)", JSON.stringify(compaction));
+  return compaction;
+}
+
+/**
+ * COMPACT (Rust): the lake-compute container reads, sorts and writes each day's
+ * files (gRPC); the TS appender only writes the manifest and commits (replace).
+ * Rewrites run `concurrency` days at a time; commits are serialized here (a
+ * concurrent commit would just rebuild the manifest list and retry).
+ */
+async function compactRust(table: string, app: IcebergAppender, writes: CountingStore, concurrency = 2) {
+  const t1 = performance.now();
+  const { md, byDay } = await filesByDay(app, table);
+  const schema = md.schemas.find((x: any) => x["schema-id"] === md["current-schema-id"]);
+  const c = compute();
+  const io = { getRequests: 0, getBytes: 0, putRequests: 0, putBytes: 0, listRequests: 0, headRequests: 0 };
+  let rows = 0;
+  let files = 0;
+  let serviceMs = 0;
+  let commitMs = 0;
+  let commits = 0;
+  let commitChain = Promise.resolve();
+  const days = [...byDay.values()];
+  const worker = async () => {
+    for (let d = days.shift(); d; d = days.shift()) {
+      const day = new Date(Number(d.partition.day) * 86_400_000).toISOString().slice(0, 10);
+      const r = await c.rewrite({ inputPaths: d.paths, inputSizes: d.sizes, outputDir: `${md.location}/data/day=${day}`, schema, sortBy: EVENTS_SORT, rowGroupRows: 16_384, maxRowsPerFile: 100_000, zstdLevel: 3 });
+      if (r.rowsOut !== r.rowsIn) throw new Error(`rewrite changed row count ${r.rowsIn} → ${r.rowsOut}`);
+      for (const k of Object.keys(io) as (keyof typeof io)[]) io[k] += r.io[k];
+      rows += r.rowsOut;
+      files += r.files.length;
+      serviceMs += r.ms;
+      const done = commitChain.then(async () => {
+        const tc = performance.now();
+        await app.rewrite(d.paths, { prebuilt: r.files, partition: d.partition });
+        commitMs += performance.now() - tc;
+        commits++;
+      });
+      commitChain = done.catch(() => undefined);
+      await done;
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
+  const compaction = {
+    engine: `Rust container (DataFusion sort + arrow-rs Parquet writer, gRPC), TS manifest+commit; ${concurrency} days in flight`,
+    days: byDay.size, rowsRewritten: rows, filesWritten: files, commits, seconds: +((performance.now() - t1) / 1000).toFixed(1),
+    serviceSecondsSum: +(serviceMs / 1000).toFixed(1), commitSecondsSum: +(commitMs / 1000).toFixed(1), serviceIo: io, driverWriteRequests: { ...writes.counts }, sizeBeforeCleanup: await tableSize(table),
+  };
+  console.error("compaction (rust)", JSON.stringify(compaction));
+  return compaction;
+}
+
+async function maintain(table: string) {
   const s0 = await catalogS3Counts();
   const t2 = performance.now();
   const admin = adminCatalog();
@@ -311,11 +379,121 @@ async function layout(n: number, batch: number) {
   const s1 = await catalogS3Counts();
   const maintenance = { expire: exp.json, removeFiles: rm.json, orphanMetadata: om.json, reclaimPointers: rp.json, seconds: +((performance.now() - t2) / 1000).toFixed(1), catalogS3: { classA: s1.classA - s0.classA, classB: s1.classB - s0.classB, deletes: s1.delete - s0.delete }, sizeAfter: await tableSize(table) };
   console.error("maintenance", JSON.stringify(maintenance));
+  return maintenance;
+}
+
+const sameAll = (...qs: { queries: { result: string }[] }[]) => qs.every((q) => JSON.stringify(q.queries.map((x) => x.result)) === JSON.stringify(qs[0]!.queries.map((x) => x.result)));
+
+async function layout(n: number, batch: number) {
+  const { table, app, writes, before } = await exportShaped(n, batch);
+  const qBefore = await query(table, `layout_before_${table}`);
+  const compaction = await compactNode(table, app, writes);
+  const qAfter = await query(table, `layout_after_${table}`);
+  const maintenance = await maintain(table);
   const qFinal = await query(table, `layout_final_${table}`);
-  const verify = (q: any) => q.queries.map((x: any) => x.resultRows);
-  results[`layout_${n}`] = { table, n, exportBatchRows: batch, before, compaction, maintenance, sameResults: JSON.stringify(verify(qBefore)) === JSON.stringify(verify(qAfter)) && JSON.stringify(verify(qAfter)) === JSON.stringify(verify(qFinal)), queriesBefore: qBefore.queries, queriesAfter: qAfter.queries, queriesFinal: qFinal.queries };
+  results[`layout_${n}`] = { table, n, exportBatchRows: batch, before, compaction, maintenance, sameResults: sameAll(qBefore, qAfter, qFinal), queriesBefore: qBefore.queries, queriesAfter: qAfter.queries, queriesFinal: qFinal.queries };
   save();
 }
+
+// ---------------- Rust lake-compute (gRPC container): compaction + DataFusion queries ----------------
+const compute = () => new LakeComputeClient(process.env.COMPUTE_URL ?? "http://127.0.0.1:15051", { token: process.env.COMPUTE_TOKEN ?? "local-compute-token" });
+const DAY_US = 86_400_000_000;
+const tsLit = (us: number) => `arrow_cast(${us}, 'Timestamp(Microsecond, Some("UTC"))')`;
+const RUST_Q: Record<string, { days: number; sql: (since: string) => string }> = {
+  trends_pageviews_daily_30d: { days: 30, sql: (since) => `SELECT date_trunc('day', timestamp) d, count(*) c FROM events WHERE team_id = $team AND event = '$pageview' AND timestamp >= ${since} GROUP BY 1 ORDER BY 1` },
+  trends_pageviews_daily_7d: { days: 7, sql: (since) => `SELECT date_trunc('day', timestamp) d, count(*) c FROM events WHERE team_id = $team AND event = '$pageview' AND timestamp >= ${since} GROUP BY 1 ORDER BY 1` },
+  unique_users_by_browser_30d: { days: 30, sql: (since) => `SELECT browser, count(DISTINCT distinct_id) u FROM events WHERE team_id = $team AND timestamp >= ${since} GROUP BY 1 ORDER BY 2 DESC` },
+  funnel_3step_1h_30d: {
+    days: 30,
+    sql: (since) => `WITH e AS (SELECT distinct_id, event, timestamp ts FROM events WHERE team_id = $team AND timestamp >= ${since} AND event IN ('$pageview','signup_started','signup_completed')),
+      s1 AS (SELECT distinct_id, min(ts) t1 FROM e WHERE event = '$pageview' GROUP BY 1),
+      s2 AS (SELECT s1.distinct_id, t1, min(e.ts) t2 FROM s1 JOIN e USING (distinct_id) WHERE e.event = 'signup_started' AND e.ts > t1 AND e.ts <= t1 + INTERVAL '1 hour' GROUP BY 1, 2),
+      s3 AS (SELECT s2.distinct_id FROM s2 JOIN e USING (distinct_id) WHERE e.event = 'signup_completed' AND e.ts > t2 AND e.ts <= t1 + INTERVAL '1 hour' GROUP BY 1)
+      SELECT (SELECT count(*) FROM s1) a, (SELECT count(*) FROM s2) b, (SELECT count(*) FROM s3) c`,
+  },
+};
+
+/**
+ * The same queries on DataFusion in the container. The caller plans like a
+ * Worker/DO would: it reads the manifests once (counted separately) and sends
+ * only files whose day partition and team_id bounds can match; DataFusion then
+ * prunes row groups with footer statistics.
+ */
+async function queryRust(table: string, teams: { label: string; teamId: number; teamEvents: number }[], label: string) {
+  const meta = new CountingStore(s3("warehouse"));
+  const app = new IcebergAppender(meta, keyFor, exporterCatalog(), "analytics", table);
+  const tm = performance.now();
+  const md = (await exporterCatalog().loadTable("analytics", table))!.metadata;
+  const files = await app.liveFiles(md);
+  const planning = { ms: +(performance.now() - tm).toFixed(1), metadataReads: { ...meta.counts }, files: files.length };
+  const schema = md.schemas.find((x: any) => x["schema-id"] === md["current-schema-id"]);
+  const i64 = (b: Uint8Array | undefined) => (b ? Number(new DataView(b.buffer, b.byteOffset, 8).getBigInt64(0, true)) : null);
+  const i32 = (b: Uint8Array | undefined) => (b ? new DataView(b.buffer, b.byteOffset, 4).getInt32(0, true) : null);
+  const endUs = Math.max(...files.map((f) => i64(f.upper.get(5)) ?? 0));
+  const c = compute();
+  const out: any[] = [];
+  for (const t of teams)
+    for (const [qn, q] of Object.entries(RUST_Q)) {
+      const sinceUs = endUs - q.days * DAY_US;
+      const sinceDay = Math.floor(sinceUs / DAY_US);
+      const paths = files
+        .filter((f) => Number(f.partition.day) >= sinceDay)
+        .filter((f) => {
+          const lo = i32(f.lower.get(2));
+          const hi = i32(f.upper.get(2));
+          return lo === null || hi === null || (lo <= t.teamId && t.teamId <= hi);
+        })
+        ;
+      const sql = q.sql(tsLit(sinceUs)).replaceAll("$team", String(t.teamId));
+      const runs = [];
+      let res: Awaited<ReturnType<LakeComputeClient["query"]>> | undefined;
+      for (let i = 0; i < 3; i++) {
+        const t0 = performance.now();
+        res = await c.query(sql, [{ name: "events", schema, parquetPaths: paths.map((f) => f.path), parquetSizes: paths.map((f) => f.bytes) }]);
+        runs.push({ ms: +(performance.now() - t0).toFixed(1), serviceMs: +res.stats.ms.toFixed(1), s3Bytes: res.stats.io.getBytes, s3Requests: res.stats.io.getRequests + res.stats.io.headRequests, rowGroupsPruned: res.stats.rowGroupsPruned, rowGroupsMatched: res.stats.rowGroupsMatched });
+      }
+      const rows = res!.rows.map((r) => res!.columns.map((k) => r[k]));
+      out.push({ team: t.label, teamId: t.teamId, teamEvents: t.teamEvents, query: qn, filesSent: paths.length, runs, resultRows: rows.length, result: normalizeRows(rows) });
+      console.error(`rust ${t.label.padEnd(6)} ${qn.padEnd(30)} files=${paths.length} ${runs[0]!.ms}ms/${(runs[0]!.s3Bytes / 2 ** 20).toFixed(2)}MiB/${runs[0]!.s3Requests}req rg pruned=${runs[0]!.rowGroupsPruned} best=${Math.min(...runs.map((r) => r.ms))}ms`);
+    }
+  results[label] = { engine: "DataFusion 56 in the Rust lake-compute container (gRPC-web from Node)", planning, queries: out };
+  save();
+  return results[label];
+}
+
+/** Same before-state twice: Node vs Rust compaction, DuckDB vs DataFusion queries, all results compared. */
+async function computeLayout(n: number, batch: number) {
+  const health = await compute().health();
+  const cpus = process.env.COMPUTE_CPUS ?? "2";
+  // Node baseline on its own copy of the same (seeded) data.
+  const nodeT = await exportShaped(n, batch, "cmpnode");
+  const nodeCompaction = await compactNode(nodeT.table, nodeT.app, nodeT.writes);
+  // Rust path.
+  const { table, app, writes, before } = await exportShaped(n, batch, "cmprust");
+  const dBefore = await query(table, `computelayout_duck_before_${table}`);
+  const teams = dBefore.queries.filter((q: any) => q.query === "trends_pageviews_daily_30d").map((q: any) => ({ label: q.team, teamId: q.teamId, teamEvents: q.teamEvents }));
+  const rBefore = await queryRust(table, teams, `computelayout_rust_before_${table}`);
+  const rustCompaction = await compactRust(table, app, writes, num(process.env.COMPACT_CONCURRENCY, 2));
+  const dAfter = await query(table, `computelayout_duck_after_${table}`);
+  const rAfter = await queryRust(table, teams, `computelayout_rust_after_${table}`);
+  const maintenance = await maintain(table);
+  const dFinal = await query(table, `computelayout_duck_final_${table}`);
+  const rFinal = await queryRust(table, teams, `computelayout_rust_final_${table}`);
+  results[`compute_layout_${n}`] = {
+    n, exportBatchRows: batch, compute: { ...health, container: `${cpus} vCPU, ${process.env.COMPUTE_MEMORY_MB ?? 8192} MiB (docker limits)` },
+    tables: { node: nodeT.table, rust: table }, before, nodeCompaction, rustCompaction, maintenance,
+    sameResults: { duckdbBeforeAfterFinal: sameAll(dBefore, dAfter, dFinal), datafusionMatchesDuckdb: sameAll(dBefore, rBefore, rAfter, rFinal) },
+    perQuery: dBefore.queries.map((q: any, i: number) => ({
+      team: q.team, query: q.query,
+      duckdb: { before: brief(dBefore.queries[i]), after: brief(dAfter.queries[i]), final: brief(dFinal.queries[i]) },
+      datafusion: { before: brief(rBefore.queries[i]), after: brief(rAfter.queries[i]), final: brief(rFinal.queries[i]) },
+    })),
+    rustPlanning: { before: rBefore.planning, after: rAfter.planning, final: rFinal.planning },
+  };
+  save();
+  console.error(JSON.stringify(results[`compute_layout_${n}`].sameResults));
+}
+const brief = (q: any) => ({ coldMs: q.runs[0].ms, bestMs: Math.min(...q.runs.map((r: any) => r.ms)), s3MiB: +(q.runs[0].s3Bytes / 2 ** 20).toFixed(2), s3Requests: q.runs[0].s3Requests, ...(q.filesSent !== undefined ? { filesSent: q.filesSent, rowGroupsPruned: q.runs[0].rowGroupsPruned } : {}) });
 
 const [cmd, a1, a2] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const num = (s: string | undefined, d: number) => Number((s ?? "").replace(/^n=/, "") || d);
@@ -323,4 +501,5 @@ if (cmd === "e2e") await e2e(num(a1, 1_000_000));
 else if (cmd === "bulk") await bulk(a1!, num(a2, 10_000_000));
 else if (cmd === "query") await query(a1!);
 else if (cmd === "layout") await layout(num(a1, 10_000_000), num(a2, 250_000));
-else throw new Error("usage: e2e [n] | bulk <table> <n> | query <table> | layout [n] [exportBatchRows]");
+else if (cmd === "compute-layout") await computeLayout(num(a1, 10_000_000), num(a2, 250_000));
+else throw new Error("usage: e2e [n] | bulk <table> <n> | query <table> | layout [n] [exportBatchRows] | compute-layout [n] [exportBatchRows]");

@@ -7,3 +7,4 @@ dist/
 .env*
 .dev.vars*
 **/wasm-parquet-writer/target/
+**/lake-iceberg/compute/target/

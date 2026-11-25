@@ -6,6 +6,9 @@
  *                                        container used ONLY for interop checks)
  *   pnpm analytics auth-check <table>    stock PyIceberg + DuckDB(py) against our catalog: roles, bad secret, vending
  *   pnpm analytics catalog-crash         SIGKILL the catalog under concurrent PyIceberg exactly-once appends
+ *   pnpm analytics compute-up            (re)start the Rust lake-compute container (gRPC :15051) next to RustFS;
+ *                                        COMPUTE_CPUS / COMPUTE_MEMORY_MB emulate a Container instance type
+ *                                        (default 2 vCPU / 8192 MiB ≈ Cloudflare standard-3)
  *   pnpm analytics down                  remove containers, network and volume
  */
 import { execFileSync, spawn } from "node:child_process";
@@ -19,6 +22,8 @@ const NET = "slate-analytics";
 const RUSTFS = "slate-an-rustfs";
 const CATALOG = "slate-an-catalog";
 const PY = "slate-an-py";
+const COMPUTE = "slate-an-compute";
+const COMPUTE_IMAGE = "slate-lake-compute:local";
 const PY_IMAGE = "slate-analytics-py:local";
 const S3_PORT = 19010;
 const SHARDS = 4;
@@ -45,7 +50,7 @@ async function up() {
     docker("run", "--rm", "-u", "0", "-v", "slate-an-rustfs-data:/data", "--entrypoint", "chown", "rustfs/rustfs:1.0.6", "10001:10001", "/data");
   }
   if (!tryDocker("inspect", RUSTFS))
-    docker("run", "-d", "--name", RUSTFS, "--network", NET, "-p", `127.0.0.1:${S3_PORT}:9000`, "-v", "slate-an-rustfs-data:/data", "--tmpfs", "/logs:uid=10001,gid=10001", "-e", "RUSTFS_ACCESS_KEY=slatelocal", "-e", "RUSTFS_SECRET_KEY=slatelocalsecret", "rustfs/rustfs:1.0.6");
+    docker("run", "-d", "--name", RUSTFS, "--network", NET, "--ulimit", "nofile=1048576:1048576", "-p", `127.0.0.1:${S3_PORT}:9000`, "-v", "slate-an-rustfs-data:/data", "--tmpfs", "/logs:uid=10001,gid=10001", "-e", "RUSTFS_ACCESS_KEY=slatelocal", "-e", "RUSTFS_SECRET_KEY=slatelocalsecret", "rustfs/rustfs:1.0.6");
   for (let i = 0; ; i++) {
     try {
       await s3("warehouse").ensureBucket();
@@ -136,8 +141,20 @@ async function authCheck(table: string) {
   console.error("auth check", JSON.stringify(results.authCheck));
 }
 
+/** The Rust lake-compute service (packages/lake-iceberg/compute) as a local container. */
+function computeUp() {
+  if (!tryDocker("image", "inspect", COMPUTE_IMAGE)) execFileSync("docker", ["build", "-t", COMPUTE_IMAGE, join(root, "packages/lake-iceberg/compute")], { stdio: "inherit" });
+  tryDocker("rm", "-f", COMPUTE);
+  const cpus = process.env.COMPUTE_CPUS ?? "2";
+  const memMb = Number(process.env.COMPUTE_MEMORY_MB ?? 8192);
+  docker("run", "-d", "--name", COMPUTE, "--network", NET, "-p", "127.0.0.1:15051:50051", "--cpus", cpus, "--memory", `${memMb}m`,
+    "-e", `S3_ENDPOINT=http://${RUSTFS}:9000`, "-e", "S3_ACCESS_KEY_ID=slatelocal", "-e", "S3_SECRET_ACCESS_KEY=slatelocalsecret",
+    "-e", `MEMORY_LIMIT_MB=${Math.floor(memMb * 0.75)}`, "-e", "COMPUTE_TOKEN=local-compute-token", COMPUTE_IMAGE);
+  console.error(`lake-compute up on 127.0.0.1:15051 (${cpus} vCPU, ${memMb} MiB)`);
+}
+
 function down() {
-  for (const c of [PY, CATALOG, RUSTFS]) tryDocker("rm", "-f", c);
+  for (const c of [COMPUTE, PY, CATALOG, RUSTFS]) tryDocker("rm", "-f", c);
   tryDocker("network", "rm", NET);
   tryDocker("volume", "rm", "slate-an-rustfs-data");
 }
@@ -147,5 +164,6 @@ const num = (s: string | undefined, d: number) => Number((s ?? "").replace(/^n=/
 if (cmd === "up") await up();
 else if (cmd === "catalog-crash") await catalogCrash();
 else if (cmd === "auth-check") await authCheck(a1!);
+else if (cmd === "compute-up") computeUp();
 else if (cmd === "down") down();
 else throw new Error("usage: up | e2e [n] | bulk <table> <n> | query <table> | down");
