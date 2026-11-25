@@ -186,6 +186,30 @@ replay. Their absence never affects correctness.
   `objectKey@offset+length`. Object keys are unique and never rewritten, so the
   cache never needs invalidation and can be dropped at any time. Concurrent
   misses share one GET.
+- **Tiers below the RAM cache (`core/ranges.ts`).** Only immutable ranges reach
+  them: SST tails and blocks, and whole WAL objects. Manifests, commit probes and
+  leases never do. Both tiers are optional, and with neither the reads behave as
+  before.
+  - **Range ids.** A range is identified by `objectKey#check@offset+length`.
+    `check` is the footer CRC for SSTs and the sha256 for WALs.
+  - **Local tier (seam A).** `getSync` / `offer` / `drop`, synchronous and
+    colocated (for example Durable Object SQLite). It is consulted after a RAM
+    miss.
+    - Bytes from it go through the same decode, CRC and sha256 checks as R2
+      bytes. Bytes that fail are dropped and re-read from the source.
+    - A tier that throws counts as a miss, and `offer` never blocks.
+    - Compaction reads are never offered.
+    - `syncProbe` (`none` | `tails` | `all`) decides what the synchronous
+      `getCached` fast path may read from it. The default is `none`.
+  - **Range source (seam B).** It reads ranges on a local miss. The default is
+    the object store, and remote caches decorate it. A reader session's lease
+    guard wraps the outermost source.
+- **Reader sessions check their lifetime on every read.** `ReadSession.get` /
+  `scan` check the lease (renewing it if allowed) before answering, even when
+  RAM or the local tier holds every byte. They also check before each fetch. A
+  closed or expired session never answers.
+  - The owner's synchronous fast path is unchanged. It reads the owner's
+    current view, which nothing can collect while the owner is live.
 
 ## 6. SST format v1
 

@@ -7,21 +7,22 @@
  * tail) at the lease generation. GC never deletes an object of a leased view
  * while the lease is live; before every object fetch the session checks its
  * lease (minus the clock-skew margin), renews it if allowed, and otherwise fails
- * with LeaseExpired. A long or paused read therefore stays protected or fails
- * and must reopen; it never reads a partially collected view.
+ * with LeaseExpired. Every session read also checks the lease first, wherever
+ * its bytes come from (RAM, the local tier or R2), so a closed or expired session
+ * never answers. A long or paused read therefore stays protected or fails and
+ * must reopen; it never reads a partially collected view.
  *
  * Best-effort mode (no LeasePort, R2-only): the reader folds the commit chain
  * itself and is protected only by the owner's gcGraceMs. A collected object is
  * detected (MissingObject) and the read retries on a refreshed manifest.
  */
 import { Effect, type Scope } from "effect";
-import { sha256Hex } from "./bytes.ts";
-import { isSlateError, MissingObject, type SlateError } from "./errors.ts";
+import { isSlateError, type SlateError } from "./errors.ts";
 import type { LeaseGrant } from "./engine.ts";
-import { decodeWal } from "./log.ts";
 import { applyRecord, loadChain, readCommit, type ShardState, type WalRef } from "./manifest.ts";
 import { Memtable } from "./memtable.ts";
-import type { ByteRange, ListOptions, ObjectStoreShape } from "./store.ts";
+import { guardedSource, storeSource, type TableTiers } from "./ranges.ts";
+import type { ObjectStoreShape } from "./store.ts";
 import { decode, isolateCache, type RangeCache, type ReadError, TableReader } from "./tables.ts";
 import { err } from "./types.ts";
 import { type ReadView, type ScanOptions, type ScanResult, viewGet, viewScan } from "./view.ts";
@@ -52,19 +53,6 @@ export interface ReaderOptions {
 /** Errors of reader operations. */
 export type ReaderError = SlateError | ReadError;
 
-/** Store view that checks the session's lease before every fetch (read-only). */
-function guardedStore(inner: ObjectStoreShape, guard: Effect.Effect<void, SlateError>): ObjectStoreShape {
-  const readOnly = Effect.die(new Error("read-only store"));
-  return {
-    get: (key: string, range?: ByteRange) => guard.pipe(Effect.andThen(inner.get(key, range))) as never,
-    head: (key: string) => guard.pipe(Effect.andThen(inner.head(key))) as never,
-    put: () => readOnly,
-    putIfAbsent: () => readOnly,
-    list: (prefix: string, opts?: ListOptions) => inner.list(prefix, opts),
-    delete: () => readOnly,
-  };
-}
-
 /**
  * A leased, fixed view of one shard. Reads at the lease's seq, or at a snapshot
  * seq that was live when the session opened (the leased files keep those
@@ -76,14 +64,16 @@ export class ReadSession {
   private closed = false;
   stats = { renewals: 0, guardChecks: 0 };
   constructor(
-    private readonly store: ObjectStoreShape,
+    store: ObjectStoreShape,
     public grant: LeaseGrant,
     private readonly port: LeasePort<unknown>,
-    private readonly cache: RangeCache,
+    cache: RangeCache,
     private readonly now: () => number,
     private readonly o: { autoRenew: boolean; ttlMs?: number; atSeq: number },
+    tiers: TableTiers = {},
   ) {
-    this.tables = new TableReader(guardedStore(store, this.guard()), cache);
+    // The lease check wraps the outermost source: every fetch that leaves the process is guarded.
+    this.tables = new TableReader(store, cache, { ...tiers, source: guardedSource(tiers.source ?? storeSource(store), this.guard()) });
   }
   get atSeq() {
     return this.o.atSeq;
@@ -123,13 +113,15 @@ export class ReadSession {
 
   private view(): Effect.Effect<ReadView, ReaderError> {
     return Effect.gen({ self: this }, function* () {
-      if (!this.tail) this.tail = yield* walTail(this.grant.view.wals, this.store, this.cache, this.guard());
+      if (!this.tail) this.tail = yield* walTail(this.grant.view.wals, this.tables);
       return { mem: [this.tail], l0: this.grant.view.l0, l1: this.grant.view.l1, atSeq: this.o.atSeq };
     });
   }
 
+  /** Every read checks the session's lifetime first, even when RAM or the local tier can answer it. */
   private run<A>(f: (v: ReadView) => Effect.Effect<A, ReaderError>): Effect.Effect<A, ReaderError> {
-    return this.view().pipe(
+    return this.guard().pipe(
+      Effect.andThen(this.view()),
       Effect.flatMap(f),
       Effect.catchTag("MissingObject", (x) => this.guard().pipe(Effect.andThen(Effect.fail(err.corrupt(`object ${x.key} of a leased view is missing (lease ${this.grant.id} live)`))))),
     );
@@ -151,23 +143,11 @@ export class ReadSession {
   }
 }
 
-const walTail = (wals: WalRef[], store: ObjectStoreShape, cache: RangeCache, guard?: Effect.Effect<void, SlateError>): Effect.Effect<Memtable, ReaderError> =>
+/** The unflushed tail of a view: its WAL objects (immutable, cached by identity), applied in order. */
+const walTail = (wals: WalRef[], tables: TableReader): Effect.Effect<Memtable, ReaderError> =>
   Effect.gen(function* () {
     const m = new Memtable();
-    for (const w of wals) {
-      // WAL objects are immutable: decoded entries are cached by object identity.
-      const ck = `wal:${w.key}#${w.sha256}`;
-      let entries = cache.get<ReturnType<typeof decodeWal>>(ck);
-      if (!entries) {
-        if (guard) yield* guard;
-        const b = yield* store.get(w.key);
-        if (!b) return yield* Effect.fail(new MissingObject({ key: w.key }));
-        if ((yield* sha256Hex(b)) !== w.sha256) return yield* Effect.fail(err.corrupt(`WAL ${w.key} hash mismatch`));
-        entries = yield* decode(() => decodeWal(b));
-        cache.set(ck, entries, b.length * 2);
-      }
-      for (const e of entries) m.apply(e.seq, e.ops);
-    }
+    for (const w of wals) for (const e of yield* tables.wal(w)) m.apply(e.seq, e.ops);
     return m;
   });
 
@@ -183,8 +163,9 @@ export class SnapshotReader {
     private readonly store: ObjectStoreShape,
     private readonly opts: ReaderOptions,
     private readonly cache: RangeCache = isolateCache,
+    private readonly tiers: TableTiers = {},
   ) {
-    this.tables = new TableReader(store, cache);
+    this.tables = new TableReader(store, cache, tiers);
     this.now = opts.clock ?? Date.now;
   }
 
@@ -223,7 +204,7 @@ export class SnapshotReader {
   private tailOf(c: Cached): Effect.Effect<Memtable, ReaderError> {
     if (c.tail) return Effect.succeed(c.tail);
     this.stats.walLoads += c.state.wals.length;
-    return walTail(c.state.wals, this.store, this.cache).pipe(Effect.tap((t) => Effect.sync(() => void (c.tail = t))));
+    return walTail(c.state.wals, this.tables).pipe(Effect.tap((t) => Effect.sync(() => void (c.tail = t))));
   }
 
   /**
@@ -248,7 +229,7 @@ export class SnapshotReader {
         if (!snap || snap.expiresAt <= this.now()) return yield* Effect.fail(err.snapExpired(`snapshot ${o.snapshotId} on shard ${shard} is not retained (expired, released, or unknown); open a new snapshot`));
         atSeq = snap.seq;
       }
-      return new ReadSession(this.store, grant, port, this.cache, this.now, { autoRenew: o.autoRenew ?? true, ttlMs: o.ttlMs, atSeq });
+      return new ReadSession(this.store, grant, port, this.cache, this.now, { autoRenew: o.autoRenew ?? true, ttlMs: o.ttlMs, atSeq }, this.tiers);
     });
   }
 

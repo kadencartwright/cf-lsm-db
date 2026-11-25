@@ -33,7 +33,7 @@ function setup(over: Partial<EngineConfig> = {}) {
     renew: (_s, id, ttl) => get().renewReadLease(id, ttl),
     release: (_s, id) => get().releaseReadLease(id),
   });
-  const reader = (get: () => ShardEngine) => new SnapshotReader(mem, { maxManifestAgeMs: 0, clock: clock.now, leases: port(get) as LeasePort<unknown> }, new RangeCache(0));
+  const reader = (get: () => ShardEngine, cache = new RangeCache(0)) => new SnapshotReader(mem, { maxManifestAgeMs: 0, clock: clock.now, leases: port(get) as LeasePort<unknown> }, cache);
   return { clock, mem, cfg, open, reader };
 }
 
@@ -104,6 +104,37 @@ describe("reader leases", () => {
       // Reopen = new lease, current view.
       const again = yield* reader(() => e).open(0);
       expect((yield* again.scan({ start: utf8("p/0020"), limit: 10 })).items.length).toBe(10);
+    }),
+  );
+
+  it.live("a session checks its lifetime on every read, even when RAM holds every byte", () =>
+    Effect.gen(function* () {
+      const { clock, open, reader } = setup();
+      const e = yield* open();
+      yield* fill(e, "r/", 20);
+      yield* e.flush();
+      yield* fill(e, "r/", 5, 100); // an unflushed WAL tail too
+      const r = reader(() => e, new RangeCache(1 << 20));
+      const sess = yield* r.open(0, { autoRenew: false });
+      expect(str(yield* sess.get(utf8("r/0007")))).toBe("v7");
+      expect(str(yield* sess.get(utf8("r/0101")))).toBe("v101");
+      const fetched = sess.stats.guardChecks;
+      expect(str(yield* sess.get(utf8("r/0007")))).toBe("v7"); // RAM answers, the lease is still checked
+      expect(sess.stats.guardChecks).toBe(fetched + 1);
+      clock.advance(10_000);
+      expect(yield* tagOf(sess.get(utf8("r/0007")))).toBe("LeaseExpired");
+      expect(yield* tagOf(sess.scan({ start: utf8("r/"), limit: 5 }))).toBe("LeaseExpired");
+      // A closed session refuses too.
+      const s2 = yield* r.open(0);
+      expect(str(yield* s2.get(utf8("r/0003")))).toBe("v3");
+      yield* s2.close();
+      expect(yield* tagOf(s2.get(utf8("r/0003")))).toBe("LeaseExpired");
+      // Auto-renewing sessions renew on a RAM-answered read near expiry instead of failing.
+      const s3 = yield* r.open(0, { autoRenew: true });
+      expect(str(yield* s3.get(utf8("r/0004")))).toBe("v4");
+      clock.advance(9_950);
+      expect(str(yield* s3.get(utf8("r/0004")))).toBe("v4");
+      expect(s3.stats.renewals).toBe(1);
     }),
   );
 

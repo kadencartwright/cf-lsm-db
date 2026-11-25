@@ -41,6 +41,7 @@ import { collect, fromIterator, type Pull } from "./pull.ts";
 import type { SstRef } from "./sst.ts";
 import { SstBuilder } from "./sst.ts";
 import type { ObjectStoreShape } from "./store.ts";
+import type { TableTiers } from "./ranges.ts";
 import { decode, isolateCache, MISS, type RangeCache, type ReadError, TableReader } from "./tables.ts";
 import { type EngineConfig, err, type Op, type SlateError, type Version, type WriteReceipt } from "./types.ts";
 import { type ReadView, type ScanOptions, viewGet, viewGetSync, viewScan } from "./view.ts";
@@ -54,6 +55,8 @@ export interface EngineDeps {
   /** Semantic time override (tests); default: the Effect Clock. */
   clock?: () => number;
   cache?: RangeCache;
+  /** Tiers below the RAM cache (local tier, range source, sync-probe mode). Default: none. */
+  tiers?: TableTiers;
   /** Non-authoritative checkpoint hints (e.g. from DO SQLite). */
   checkpointHints?: number[];
   /** Called after a checkpoint is durably in R2 (sparse local bookkeeping). */
@@ -237,7 +240,7 @@ export class ShardEngine {
     this.cfg = deps.config;
     this.store = deps.store;
     this.now = deps.clock ?? (() => clock.currentTimeMillisUnsafe());
-    this.reader = new TableReader(deps.store, deps.cache ?? isolateCache);
+    this.reader = new TableReader(deps.store, deps.cache ?? isolateCache, deps.tiers);
     this.commits = commits;
   }
 

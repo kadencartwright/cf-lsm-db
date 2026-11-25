@@ -38,7 +38,8 @@ export { SnapshotReader, ReadSession, type LeasePort, type ReaderOptions, type R
 export { readChanges } from "./core/changes.ts";
 export { type ShardState, type CommitRecord, type CursorRec, type RetentionPolicyRec, type ReaderLeaseRec, type SnapshotRec, keys, loadChain, readFloor } from "./core/manifest.ts";
 export type { SstRef } from "./core/sst.ts";
-export { TableReader, RangeCache, isolateCache, type ReadError } from "./core/tables.ts";
+export { TableReader, RangeCache, isolateCache, type ReadError, type WalEntries } from "./core/tables.ts";
+export { type ImmutableRange, type LocalRangeTier, type RangeKind, type RangeSource, type ReadIntent, type SyncProbe, type TableTiers, type TierStats, emptyTierStats, guardedSource, rangeId, storeSource } from "./core/ranges.ts";
 export type { ReadView, ScanOptions, ScanResult } from "./core/view.ts";
 export { defaultConfig, type EngineConfig, err, type Op, SlateError, type SlateErrorCode, type Version, type WriteReceipt } from "./core/types.ts";
 export { compareBytes, concat, CorruptionError, fromBase64, fromHex, fromUtf8, newId, prefixEnd, randomId, sha256Hex, toBase64, toHex, utf8 } from "./core/bytes.ts";
