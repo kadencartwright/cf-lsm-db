@@ -44,4 +44,4 @@ export { defaultConfig, type EngineConfig, err, type Op, SlateError, type SlateE
 export { compareBytes, concat, CorruptionError, fromBase64, fromHex, fromUtf8, newId, prefixEnd, randomId, sha256Hex, toBase64, toHex, utf8 } from "./core/bytes.ts";
 export { routingSegment, shardFor, shardObjectName } from "./routing.ts";
 export { Database, type DatabaseOptions } from "./database.ts";
-export { SlateClient, SlateHttpError, type BatchOp, type Receipt } from "./client.ts";
+export { SlateClient, SlateHttpError, SlateTransportError, type SlateClientError, type SlateClientOptions, type BatchOp, type Receipt } from "./client.ts";

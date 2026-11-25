@@ -69,3 +69,36 @@ state already lives in the DB and lake, not in SQLite.
 
 Public APIs change shape. Consumers in this repo move along with each phase,
 because nothing outside the repo depends on these packages.
+
+## Status
+
+| Phase | State |
+|---|---|
+| 0 | done |
+| 1–4 (`lsm-r2-db`) | done: engine, readers, compactor, `Database`, adapters, Cloudflare host, `ViewRunner`, HTTP API, client, scripts, unit + workerd tests. Gates: 45 unit, 26 workerd, 2 view-runner tests; e2e crash recovery PASS (40 in-flight batches killed, 26 committed without an ack, all atomic and deduplicated on retry); core bench at or above baseline except memtable point gets (−24%) and batched writes (−11%) |
+| 5–7 | next |
+
+## Deviations from the plan (and why)
+
+- **DO ⇄ Worker calls use `wire.ts`, not `effect/rpc`.** A DO method runs its
+  Effect and returns the `Exit` encoded for the wire (success value by
+  structured clone, failure as the `SlateError` schema encoding). The caller's
+  `shardClient(env, shard)` decodes it back into the same tagged error classes,
+  so both sides are typed Effects and nothing crosses as an untyped throw.
+  `effect/rpc` would add a protocol layer (framing, serialization, its own
+  client) on top of DO RPC, which already provides typed method calls and
+  structured clone; it bought nothing here and cost a second serialization.
+- **HTTP routes use `HttpRouter` from `effect/http`, not `effect/http-api`.**
+  The engine API is small and its bodies are already validated by hand-written
+  parsers tied to the binary key encoding. Schema-typed endpoints remain an
+  option for the app APIs (phase 6).
+- **Errors that cross boundaries are `Schema.TaggedError` classes** (Effect 4's
+  name for the schema-backed tagged error).
+- **Durable Object classes run Effects with `Effect.runPromise` per call**
+  rather than a `ManagedRuntime`; they need no services beyond what the engine
+  instance already holds. The engine's lifetime is a `Scope` owned by the DO.
+- **Fixture process control** (`scripts/local.ts`) uses `effect/process`
+  for spawning and output, plus a synchronous `/proc` walk for the hard-kill
+  path: Alchemy's sidecar puts workerd in its own process group, which the
+  spawner's group kill does not reach, and a crash test must signal the whole
+  tree immediately.

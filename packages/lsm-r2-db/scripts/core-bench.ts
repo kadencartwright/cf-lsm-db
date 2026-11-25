@@ -3,17 +3,17 @@
  * Effect migration. Writes, point reads, scans, flush + compaction, recovery.
  *   pnpm --filter @slate/lsm-r2-db core-bench [label]
  */
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { Effect } from "effect";
+import { Effect, FileSystem } from "effect";
 import { defaultConfig, memStore, ShardEngine, utf8 } from "../src/index.ts";
 import { runCompaction } from "../src/core/compactor.ts";
 import { RangeCache } from "../src/core/tables.ts";
+import { runLocal } from "./local.ts";
 
 const label = process.argv[2] ?? "baseline";
 const cfg = { ...defaultConfig, groupDelayMs: 0, flushBytes: 4 << 20, tableBytes: 8 << 20, l0CompactTrigger: 1 << 30 };
 const out: Record<string, number> = {};
-const time = <E>(name: string, f: () => Effect.Effect<number, E>) =>
+const time = <E, R>(name: string, f: () => Effect.Effect<number, E, R>) =>
   Effect.gen(function* () {
     const runs: number[] = [];
     let n = 0;
@@ -89,10 +89,11 @@ const program = Effect.gen(function* () {
   );
   yield* time("recover_open", () => Effect.scoped(ShardEngine.open({ store: mem, shard: 0, config: cfg, cache: new RangeCache(0) })).pipe(Effect.as(1)));
   const file = join(resolve(import.meta.dirname, "../../.."), "results", "effect-baseline.json");
-  mkdirSync(join(file, ".."), { recursive: true });
-  const all = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  const fs = yield* FileSystem.FileSystem;
+  yield* fs.makeDirectory(join(file, ".."), { recursive: true });
+  const all = (yield* fs.exists(file)) ? JSON.parse(yield* fs.readFileString(file)) : {};
   all[label] = { at: new Date().toISOString(), node: process.version, n: N, ...out };
-  writeFileSync(file, JSON.stringify(all, null, 2));
+  yield* fs.writeFileString(file, JSON.stringify(all, null, 2));
 });
 
-await Effect.runPromise(Effect.scoped(program));
+runLocal(program);

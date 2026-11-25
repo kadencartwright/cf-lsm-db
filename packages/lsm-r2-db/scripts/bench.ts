@@ -9,12 +9,11 @@
  *   pnpm bench            # all configurations
  *   pnpm bench -- quick   # smaller N
  */
-import { mkdirSync, writeFileSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { join } from "node:path";
-import * as Effect from "effect/Effect";
+import { Console, Effect, FileSystem } from "effect";
 import { SlateClient } from "../src/client.ts";
-import { fixture, root } from "./local.ts";
+import { fixture, root, runLocal } from "./local.ts";
 
 const quick = process.argv.includes("quick");
 const N = quick ? 120 : 400;
@@ -37,24 +36,25 @@ const pct = (xs: number[], p: number) => {
   return +s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))]!.toFixed(2);
 };
 
-async function timed<T>(n: number, conc: number, f: (i: number) => Promise<T>) {
-  const lat: number[] = [];
-  let next = 0;
-  const t0 = performance.now();
-  await Promise.all(
-    Array.from({ length: conc }, async () => {
+/** `n` operations by `conc` closed-loop workers; per-op latency and wall time. */
+const timed = <E>(n: number, conc: number, f: (i: number) => Effect.Effect<unknown, E>) =>
+  Effect.gen(function* () {
+    const lat: number[] = [];
+    let next = 0;
+    const t0 = performance.now();
+    const worker = Effect.gen(function* () {
       for (;;) {
         const i = next++;
         if (i >= n) return;
         const s = performance.now();
-        await f(i);
+        yield* f(i);
         lat.push(performance.now() - s);
       }
-    }),
-  );
-  const wall = performance.now() - t0;
-  return { n, conc, wallMs: +wall.toFixed(1), opsPerSec: +((n / wall) * 1000).toFixed(1), p50: pct(lat, 50), p95: pct(lat, 95), p99: pct(lat, 99), max: pct(lat, 100) };
-}
+    });
+    yield* Effect.all(Array.from({ length: conc }, () => worker), { concurrency: "unbounded", discard: true });
+    const wall = performance.now() - t0;
+    return { n, conc, wallMs: +wall.toFixed(1), opsPerSec: +((n / wall) * 1000).toFixed(1), p50: pct(lat, 50), p95: pct(lat, 95), p99: pct(lat, 99), max: pct(lat, 100) } as Record<string, unknown>;
+  });
 
 const value = (i: number) => `v${i}-`.padEnd(128, "x");
 
@@ -62,17 +62,17 @@ const runConfig = (cfg: Cfg) =>
   Effect.scoped(
     Effect.gen(function* () {
       const f = yield* fixture({ instance: `bench-${cfg.name}-${Date.now().toString(36)}`, config: cfg.config });
-      const c = new SlateClient(f.url, 3, f.token);
-      const shard = yield* Effect.promise(() => c.route("bench/x"));
+      const c = yield* SlateClient.make({ baseUrl: f.url, retries: 3, token: f.token });
+      const shard = yield* c.route("bench/x");
       const rows: Record<string, unknown>[] = [];
-      const phase = (name: string, run: () => Promise<Record<string, unknown>>) =>
-        Effect.promise(async () => {
-          await c.admin(shard, "status"); // make sure the owner is open before counting
-          await c.admin(shard, "reset-counters");
-          await c.resetReader();
-          const t = await run();
-          const st = await c.admin(shard, "status");
-          const rd = await c.readerMetrics();
+      const phase = <E>(name: string, run: Effect.Effect<Record<string, unknown>, E>) =>
+        Effect.gen(function* () {
+          yield* c.admin(shard, "status"); // make sure the owner is open before counting
+          yield* c.admin(shard, "reset-counters");
+          yield* c.resetReader();
+          const t = yield* run;
+          const st = yield* c.admin(shard, "status");
+          const rd = yield* c.readerMetrics();
           const m = st.metrics;
           rows.push({
             config: cfg.name,
@@ -95,41 +95,47 @@ const runConfig = (cfg: Cfg) =>
           });
         });
 
-      yield* phase("point-write c=1", () => timed(N / 2, 1, (i) => c.put(`bench/s${i}`, value(i))));
-      yield* phase("point-write c=32", () => timed(N, 32, (i) => c.put(`bench/k${String(i).padStart(5, "0")}`, value(i), `pw-${i}`)));
-      yield* phase("batch-write 10 ops c=8", () =>
+      yield* phase("point-write c=1", timed(N / 2, 1, (i) => c.put(`bench/s${i}`, value(i))));
+      yield* phase("point-write c=32", timed(N, 32, (i) => c.put(`bench/k${String(i).padStart(5, "0")}`, value(i), `pw-${i}`)));
+      yield* phase("batch-write 10 ops c=8",
         timed(N / 4, 8, (i) => c.batch(Array.from({ length: 10 }, (_, j) => ({ op: "put" as const, key: `bench/b${String(i * 10 + j).padStart(5, "0")}`, value: value(i * 10 + j) })), `bw-${i}`)),
       );
-      yield* phase("flush + compaction", async () => {
-        const t0 = performance.now();
-        await c.admin(shard, "flush");
-        await c.admin(shard, "compact");
-        for (let i = 0; i < 300; i++) {
-          const st = await c.admin(shard, "status");
-          if (st.l0 === 0 && st.l1 > 0) break;
-          await new Promise((r) => setTimeout(r, 50));
-        }
-        return { wallMs: +(performance.now() - t0).toFixed(1) };
-      });
-      yield* phase("owner point-read c=16 (cold DO cache)", () => timed(N, 16, (i) => c.get(`bench/k${String((i * 7919) % N).padStart(5, "0")}`)));
-      yield* phase("owner point-read c=16 (warm)", () => timed(N, 16, (i) => c.get(`bench/k${String((i * 7919) % N).padStart(5, "0")}`)));
-      const snap = yield* Effect.promise(() => c.snapshot(shard, 600_000));
-      yield* phase("snapshot point-read c=16 (reader, cold)", () => timed(N, 16, (i) => c.snapshotGet(shard, snap.id, `bench/k${String((i * 7919) % N).padStart(5, "0")}`)));
-      yield* phase("owner scan limit=100 c=4", () => timed(40, 4, (i) => c.scan(`bench/k${String(i % 4)}`, { limit: 100 })));
-      yield* phase("snapshot scan limit=100 c=4 (reader)", () => timed(40, 4, (i) => c.snapshotScan(shard, snap.id, `bench/k${String(i % 4)}`, 100)));
-      yield* phase("idempotent retry c=16 (dedup hits)", () => timed(N / 2, 16, (i) => c.put(`bench/k${String(i).padStart(5, "0")}`, value(i), `pw-${i}`)));
+      yield* phase(
+        "flush + compaction",
+        Effect.gen(function* () {
+          const t0 = performance.now();
+          yield* c.admin(shard, "flush");
+          yield* c.admin(shard, "compact");
+          for (let i = 0; i < 300; i++) {
+            const st = yield* c.admin(shard, "status");
+            if (st.l0 === 0 && st.l1 > 0) break;
+            yield* Effect.sleep(50);
+          }
+          return { wallMs: +(performance.now() - t0).toFixed(1) };
+        }),
+      );
+      yield* phase("owner point-read c=16 (cold DO cache)", timed(N, 16, (i) => c.get(`bench/k${String((i * 7919) % N).padStart(5, "0")}`)));
+      yield* phase("owner point-read c=16 (warm)", timed(N, 16, (i) => c.get(`bench/k${String((i * 7919) % N).padStart(5, "0")}`)));
+      const snap = yield* c.snapshot(shard, 600_000);
+      yield* phase("snapshot point-read c=16 (reader, cold)", timed(N, 16, (i) => c.snapshotGet(shard, snap.id, `bench/k${String((i * 7919) % N).padStart(5, "0")}`)));
+      yield* phase("owner scan limit=100 c=4", timed(40, 4, (i) => c.scan(`bench/k${String(i % 4)}`, { limit: 100 })));
+      yield* phase("snapshot scan limit=100 c=4 (reader)", timed(40, 4, (i) => c.snapshotScan(shard, snap.id, `bench/k${String(i % 4)}`, 100)));
+      yield* phase("idempotent retry c=16 (dedup hits)", timed(N / 2, 16, (i) => c.put(`bench/k${String(i).padStart(5, "0")}`, value(i), `pw-${i}`)));
       return rows;
     }),
   );
 
+runLocal(
+  Effect.gen(function* () {
 const all: Record<string, unknown>[] = [];
 for (const cfg of configs) {
-  console.error(`== ${cfg.name}: ${cfg.desc}`);
-  all.push(...(await Effect.runPromise(runConfig(cfg))));
+  yield* Console.error(`== ${cfg.name}: ${cfg.desc}`);
+  all.push(...(yield* runConfig(cfg)));
 }
 const env = { node: process.version, cpus: cpus()[0]?.model, logicalCpus: cpus().length, memGiB: Math.round(totalmem() / 2 ** 30), date: new Date().toISOString(), N, valueBytes: 128 };
-mkdirSync(join(root, "results"), { recursive: true });
-writeFileSync(join(root, "results", "bench.json"), JSON.stringify({ env, configs, rows: all }, null, 2));
+const fs = yield* FileSystem.FileSystem;
+yield* fs.makeDirectory(join(root, "results"), { recursive: true });
+yield* fs.writeFileString(join(root, "results", "bench.json"), JSON.stringify({ env, configs, rows: all }, null, 2));
 
 // Markdown table
 const lines = [
@@ -143,5 +149,7 @@ const lines = [
   `|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`,
   ...all.map((r: any) => `| ${r.config} | ${r.phase} | ${r.n ?? ""} | ${r.conc ?? ""} | ${r.opsPerSec ?? ""} | ${r.p50 ?? ""} | ${r.p95 ?? ""} | ${r.p99 ?? ""} | ${r.ownerR2.classA} | ${r.ownerR2.classB} | ${r.readerR2?.classB ?? 0} | ${r.compactionWorkerR2 ? `${r.compactionWorkerR2.classA}/${r.compactionWorkerR2.classB}` : "0/0"} | ${r.commits} | ${r.avgGroupSize} | ${r.doRequests} | ${r.sqliteWrites} | ${r.alarmsSet} | ${r.maxPendingBytes} | ${r.maxMemBytes} |`),
 ];
-writeFileSync(join(root, "results", "bench.md"), lines.join("\n") + "\n");
-console.log(lines.join("\n"));
+yield* fs.writeFileString(join(root, "results", "bench.md"), lines.join("\n") + "\n");
+yield* Console.log(lines.join("\n"));
+  }),
+);
