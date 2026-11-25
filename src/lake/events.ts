@@ -94,7 +94,7 @@ export function toColumns(rows: (EventRow & { _shard: number; _seq: number })[])
     c.team_id![i] = e.team_id;
     c.event![i] = e.event;
     c.distinct_id![i] = e.distinct_id;
-    c.timestamp![i] = BigInt(e.timestamp) * 1000n; // ms → µs
+    c.timestamp![i] = e.timestamp * 1000; // ms → µs (exact: < 2^53)
     c.session_id![i] = e.session_id;
     c.browser![i] = e.browser;
     c.os![i] = e.os;

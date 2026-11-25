@@ -48,6 +48,14 @@ class Buf {
     }
     this.byte(Number(x));
   }
+  /** Write a 4-byte length prefix + UTF-8 bytes of s, encoding in place. */
+  lenString(s: string) {
+    this.ensure(4 + s.length * 3);
+    const at = this.n;
+    const { written } = te.encodeInto(s, this.b.subarray(at + 4));
+    new DataView(this.b.buffer).setUint32(at, written, true);
+    this.n = at + 4 + written;
+  }
   u32le(v: number) {
     this.ensure(4);
     new DataView(this.b.buffer).setUint32(this.n, v >>> 0, true);
@@ -157,11 +165,7 @@ function rle(values: ArrayLike<number>, bitWidth: number, w: Buf) {
 
 function plainValues(type: ColumnType, vals: CellValue[], w: Buf) {
   if (type === "string") {
-    for (const v of vals) {
-      const b = te.encode(v as string);
-      w.u32le(b.length);
-      w.bytes(b);
-    }
+    for (const v of vals) w.lenString(v as string);
   } else if (type === "int32") {
     const a = new Uint8Array(vals.length * 4);
     const dv = new DataView(a.buffer);
@@ -170,7 +174,13 @@ function plainValues(type: ColumnType, vals: CellValue[], w: Buf) {
   } else {
     const a = new Uint8Array(vals.length * 8);
     const dv = new DataView(a.buffer);
-    vals.forEach((v, i) => dv.setBigInt64(i * 8, BigInt(v as number | bigint), true));
+    for (let i = 0; i < vals.length; i++) {
+      const v = vals[i]!;
+      if (typeof v === "number" && v >= 0) {
+        dv.setUint32(i * 8, v % 0x1_0000_0000, true);
+        dv.setUint32(i * 8 + 4, Math.floor(v / 0x1_0000_0000), true);
+      } else dv.setBigInt64(i * 8, BigInt(v as number | bigint), true);
+    }
     w.bytes(a);
   }
 }
@@ -183,15 +193,22 @@ function statBytes(type: ColumnType, v: CellValue): Uint8Array {
   return new Uint8Array(b.buffer);
 }
 const cmp = (type: ColumnType, a: CellValue, b: CellValue) => {
-  if (type === "string") return (a as string) < (b as string) ? -1 : (a as string) > (b as string) ? 1 : 0; // UTF-16 order == byte order for BMP/ASCII data
+  if (type === "string" || (typeof a === "number" && typeof b === "number")) return (a as string) < (b as string) ? -1 : (a as string) > (b as string) ? 1 : 0; // UTF-16 order == byte order for BMP/ASCII data
   const x = BigInt(a as number | bigint);
   const y = BigInt(b as number | bigint);
   return x < y ? -1 : x > y ? 1 : 0;
 };
 
 export type Codec = "gzip" | "none";
+/** Optional synchronous gzip (e.g. node:zlib gzipSync at level 1); defaults to CompressionStream("gzip"). */
+export type GzipFn = (b: Uint8Array) => Uint8Array;
+let gzipImpl: GzipFn | null = null;
+export function setGzip(f: GzipFn | null) {
+  gzipImpl = f;
+}
 async function compress(codec: Codec, b: Uint8Array): Promise<Uint8Array> {
   if (codec === "none") return b;
+  if (gzipImpl) return gzipImpl(b);
   const cs = new CompressionStream("gzip");
   const out = new Response(new Blob([b as Uint8Array<ArrayBuffer>]).stream().pipeThrough(cs)).arrayBuffer();
   return new Uint8Array(await out);
@@ -390,3 +407,22 @@ export async function writeParquet(cols: ColumnSpec[], data: CellValue[][], o: W
   file.bytes(te.encode("PAR1"));
   return { bytes: file.out(), rows, rowGroups: rowGroups.length, splitOffsets, columns: stats };
 }
+
+/** Iceberg-facing column statistics computed in one pass (used with writers that do not report them). */
+export function columnStats(cols: ColumnSpec[], data: CellValue[][]): ColumnStats[] {
+  return cols.map((spec, c) => {
+    const s: ColumnStats = { fieldId: spec.fieldId, bytes: 0, values: data[c]!.length, nulls: 0, min: null, max: null };
+    for (const v of data[c]!) {
+      if (v === null || v === undefined) {
+        s.nulls++;
+        continue;
+      }
+      if (s.min === null || cmp(spec.type, v, s.min) < 0) s.min = v;
+      if (s.max === null || cmp(spec.type, v, s.max) > 0) s.max = v;
+    }
+    return s;
+  });
+}
+
+/** A Parquet file writer: the TypeScript one below by default, or the Rust→wasm one (parquet-wasm.ts). */
+export type ParquetWriterFn = (cols: ColumnSpec[], data: CellValue[][], o: WriteOptions) => Promise<ParquetFileResult>;

@@ -17,6 +17,7 @@ import { RangeCache, TableReader } from "../core/tables.ts";
 import type { EventRow } from "./events.ts";
 import { toColumns } from "./events.ts";
 import type { AppendResult, IcebergAppender } from "./iceberg.ts";
+import type { ParquetWriterFn } from "./parquet.ts";
 
 export interface ExportResult {
   shard: number;
@@ -39,13 +40,14 @@ export async function readExportRows(store: ObjectStore, plan: NonNullable<Retur
   return rows;
 }
 
-export async function exportShard(engine: ShardEngine, store: ObjectStore, appender: IcebergAppender, opts: { maxSeqs?: number; skipRecord?: boolean } = {}): Promise<ExportResult | null> {
+export async function exportShard(engine: ShardEngine, store: ObjectStore, appender: IcebergAppender, opts: { maxSeqs?: number; skipRecord?: boolean; writer?: ParquetWriterFn } = {}): Promise<ExportResult | null> {
   const plan = engine.planExport(opts.maxSeqs);
   if (!plan) return null;
   const rows = await readExportRows(store, plan);
   const append = await appender.append(toColumns(rows), {
     snapshotProperties: { "slate.shard": String(plan.shard), "slate.seq_from": String(plan.from), "slate.seq_to": String(plan.upTo) },
     sortBy: ["team_id", "timestamp"],
+    writer: opts.writer,
   });
   if (!opts.skipRecord) await engine.recordExport(plan.from, plan.upTo, append.snapshotId ?? "already-committed");
   return { shard: plan.shard, from: plan.from, upTo: plan.upTo, rows: rows.length, tables: plan.tables.length, append, exportedSeq: engine.state.exportedSeq ?? 0 };

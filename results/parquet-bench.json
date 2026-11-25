@@ -1,0 +1,102 @@
+{
+  "env": {
+    "cpu": "AMD Ryzen 9 8945HS w/ Radeon 780M Graphics",
+    "node": "v24.19.0",
+    "rows": 1000000,
+    "approxRawMiB": 358,
+    "rowGroupRows": 16384,
+    "note": "single thread; median of 3 runs; same sorted input; DuckDB 1.5.6 verified each file"
+  },
+  "results": [
+    {
+      "writer": "A  TS baseline",
+      "codec": "CompressionStream gzip (level 6)",
+      "msMedianOf3": 14450,
+      "rowsPerSec": 69206,
+      "MiB": 72.1,
+      "bytesPerRow": 75.6,
+      "duckdbIdentical": true
+    },
+    {
+      "writer": "B1 TS optimized",
+      "codec": "CompressionStream gzip (level 6) — portable (Workers)",
+      "msMedianOf3": 11868,
+      "rowsPerSec": 84262,
+      "MiB": 72.1,
+      "bytesPerRow": 75.6,
+      "duckdbIdentical": true
+    },
+    {
+      "writer": "B2 TS optimized",
+      "codec": "zlib gzip level 1 (Node / Workers nodejs_compat)",
+      "msMedianOf3": 8692,
+      "rowsPerSec": 115053,
+      "MiB": 83.8,
+      "bytesPerRow": 87.8,
+      "duckdbIdentical": true
+    },
+    {
+      "writer": "B3 TS optimized",
+      "codec": "uncompressed",
+      "msMedianOf3": 6744,
+      "rowsPerSec": 148283,
+      "MiB": 318.5,
+      "bytesPerRow": 334,
+      "duckdbIdentical": true
+    },
+    {
+      "writer": "C1 Rust→wasm",
+      "codec": "uncompressed",
+      "msMedianOf3": 3210,
+      "rowsPerSec": 311549,
+      "MiB": 309.5,
+      "bytesPerRow": 324.6,
+      "duckdbIdentical": true
+    },
+    {
+      "writer": "C2 Rust→wasm",
+      "codec": "snappy",
+      "msMedianOf3": 3202,
+      "rowsPerSec": 312339,
+      "MiB": 131.1,
+      "bytesPerRow": 137.5,
+      "duckdbIdentical": true
+    },
+    {
+      "writer": "C3 Rust→wasm",
+      "codec": "gzip level 1 (miniz_oxide)",
+      "msMedianOf3": 4017,
+      "rowsPerSec": 248932,
+      "MiB": 97.1,
+      "bytesPerRow": 101.9,
+      "duckdbIdentical": true
+    },
+    {
+      "writer": "C4 Rust→wasm",
+      "codec": "gzip level 6 (miniz_oxide)",
+      "msMedianOf3": 12488,
+      "rowsPerSec": 80074,
+      "MiB": 81.4,
+      "bytesPerRow": 85.4,
+      "duckdbIdentical": true
+    },
+    {
+      "writer": "C5 Rust→wasm",
+      "codec": "zstd level 1 (libzstd compiled to wasm)",
+      "msMedianOf3": 3649,
+      "rowsPerSec": 274039,
+      "MiB": 82.6,
+      "bytesPerRow": 86.6,
+      "duckdbIdentical": true
+    },
+    {
+      "writer": "C6 Rust→wasm",
+      "codec": "zstd level 3 (libzstd compiled to wasm)",
+      "msMedianOf3": 3755,
+      "rowsPerSec": 266289,
+      "MiB": 80.4,
+      "bytesPerRow": 84.3,
+      "duckdbIdentical": true
+    }
+  ]
+}

@@ -28,7 +28,9 @@
     "rivet:bench": "node --import tsx scripts/rivet-bench.ts",
     "rivet:max": "node --import tsx scripts/rivet-max.ts",
     "analytics": "node --import tsx scripts/analytics.ts",
-    "lake": "node --max-old-space-size=16384 --import tsx scripts/lake.ts"
+    "lake": "node --max-old-space-size=16384 --import tsx scripts/lake.ts",
+    "parquet-bench": "node --max-old-space-size=16384 --import tsx scripts/parquet-bench.ts",
+    "wasm:build": "cd wasm/parquet-writer && CC_wasm32_unknown_unknown=clang AR_wasm32_unknown_unknown=llvm-ar-21 cargo build --release --target wasm32-unknown-unknown && wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals target/wasm32-unknown-unknown/release/slate_parquet_wasm.wasm -o ../../src/lake/parquet.wasm"
   },
   "dependencies": {
     "effect": "4.1.4"

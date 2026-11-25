@@ -1,0 +1,19 @@
+[package]
+name = "slate-parquet-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Pinned; no default features: pure-Rust codecs only (gzip via miniz_oxide, snappy) so it builds for wasm32-unknown-unknown.
+parquet = { version = "=60.1.0", default-features = false, features = ["flate2", "flate2-rust_backened", "snap", "zstd"] }
+bytes = "=1.11.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

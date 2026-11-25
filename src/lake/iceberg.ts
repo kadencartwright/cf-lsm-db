@@ -15,7 +15,7 @@
 import { randomId } from "../core/bytes.ts";
 import type { ObjectStore } from "../core/store.ts";
 import { readAvroFile, writeAvroFile } from "./avro.ts";
-import { type CellValue, type ColumnSpec, type ColumnType, writeParquet } from "./parquet.ts";
+import { type CellValue, type ColumnSpec, type ColumnType, type ParquetWriterFn, writeParquet } from "./parquet.ts";
 import type { RestCatalogClient } from "./rest.ts";
 
 type Json = any;
@@ -133,6 +133,8 @@ export interface AppendOptions {
   rowGroupRows?: number;
   maxRowsPerFile?: number;
   maxAttempts?: number;
+  /** Parquet writer (default: the TypeScript writer with gzip; see wasmWriter for Rust→wasm + zstd). */
+  writer?: ParquetWriterFn;
 }
 export interface AppendResult {
   status: "committed" | "already-committed";
@@ -224,7 +226,7 @@ export class IcebergAppender {
       for (let s = 0; s < idx.length; s += maxRows) {
         const part = idx.slice(s, s + maxRows);
         const data = cols.map((c) => part.map((i) => get(c, i)));
-        const f = await writeParquet(cols, data, { rowGroupRows: o.rowGroupRows ?? 16_384, codec: "gzip" });
+        const f = await (o.writer ?? writeParquet)(cols, data, { rowGroupRows: o.rowGroupRows ?? 16_384, codec: "gzip" });
         const dir = pfields.map((p: Json, j: number) => `${p.name}=${p.transform === "day" && pv[j] !== null ? new Date(pv[j] * 86_400_000).toISOString().slice(0, 10) : pv[j]}`).join("/");
         const path = `${md.location}/data/${dir ? dir + "/" : ""}${crypto.randomUUID()}.parquet`;
         await this.store.put(this.keyFor(path), f.bytes);
@@ -243,14 +245,14 @@ export class IcebergAppender {
             partition: Object.fromEntries(pfields.map((p: Json, j: number) => [p.name, pv[j]])),
             record_count: f.rows,
             file_size_in_bytes: f.bytes.length,
-            column_sizes: map((c) => c.bytes),
+            column_sizes: map((c) => (c.bytes > 0 ? c.bytes : null)),
             value_counts: map((c) => c.values),
             null_value_counts: map((c) => c.nulls),
             nan_value_counts: null,
             lower_bounds: map((c, sp) => boundBytes(sp.type, c.min)),
             upper_bounds: map((c, sp) => boundBytes(sp.type, c.max)),
             key_metadata: null,
-            split_offsets: f.splitOffsets,
+            split_offsets: f.splitOffsets.length ? f.splitOffsets : null,
             equality_ids: null,
             sort_order_id: null,
           },
@@ -381,6 +383,6 @@ export const EVENTS_SCHEMA = {
   ],
 };
 export const EVENTS_SPEC = { "spec-id": 0, fields: [{ "source-id": 5, "field-id": 1000, transform: "day", name: "day" }] };
-export const EVENTS_PROPERTIES = { "write.parquet.compression-codec": "gzip", "write.metadata.delete-after-commit.enabled": "true", "write.metadata.previous-versions-max": "50" };
+export const EVENTS_PROPERTIES = { "write.parquet.compression-codec": "zstd", "write.metadata.delete-after-commit.enabled": "true", "write.metadata.previous-versions-max": "50" };
 
 export { randomId };

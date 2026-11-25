@@ -24,6 +24,7 @@ export default defineConfig({
     cloudflareTest({
       main: t.main,
       miniflare: {
+        modulesRules: [{ type: "CompiledWasm", include: ["**/*.wasm"], fallthrough: true }],
         compatibilityDate: t.compatibilityDate,
         r2Buckets: { [t.bucket.binding]: t.bucket.name },
         durableObjects: { [t.durable.binding]: { className: t.durable.className, useSQLite: true }, [t.catalog.binding]: { className: t.catalog.className, useSQLite: true } },

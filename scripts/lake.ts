@@ -21,10 +21,14 @@ import { events, toColumns } from "../src/lake/events.ts";
 import { exportShard, readExportRows } from "../src/lake/export.ts";
 import { EVENTS_PROPERTIES, EVENTS_SCHEMA, EVENTS_SPEC, IcebergAppender } from "../src/lake/iceberg.ts";
 import { RestCatalogClient } from "../src/lake/rest.ts";
+import { WasmParquet, wasmWriter } from "../src/lake/parquet-wasm.ts";
+import type { ParquetWriterFn } from "../src/lake/parquet.ts";
 import { shardFor } from "../src/routing.ts";
 import { root } from "./local.ts";
 
 const S3_PORT = 19010;
+// Parquet writer: Rust→wasm + zstd by default (see docs/benchmark-parquet); --writer=ts for the TypeScript writer.
+const WRITER: ParquetWriterFn | undefined = process.argv.includes("--writer=ts") ? undefined : wasmWriter(await WasmParquet.load(readFileSync(join(import.meta.dirname, "../src/lake/parquet.wasm"))), "zstd3");
 const CATALOG = "http://127.0.0.1:18181";
 const SHARDS = 4;
 const s3 = (bucket: string) => new S3Store({ endpoint: `http://127.0.0.1:${S3_PORT}`, bucket, accessKeyId: "slatelocal", secretAccessKey: "slatelocalsecret" });
@@ -165,15 +169,15 @@ async function e2e(n: number) {
       const plan = e.planExport()!;
       const rows = await readExportRows(store, plan);
       const props = { "slate.shard": "0", "slate.seq_from": String(plan.from), "slate.seq_to": String(plan.upTo) };
-      const [a, b] = await Promise.all([appender().append(toColumns(rows), { snapshotProperties: props, sortBy: ["team_id", "timestamp"] }), appender().append(toColumns(rows), { snapshotProperties: props, sortBy: ["team_id", "timestamp"] })]);
+      const [a, b] = await Promise.all([appender().append(toColumns(rows), { snapshotProperties: props, sortBy: ["team_id", "timestamp"], writer: WRITER }), appender().append(toColumns(rows), { snapshotProperties: props, sortBy: ["team_id", "timestamp"], writer: WRITER })]);
       await e.recordExport(plan.from, plan.upTo, a.snapshotId ?? b.snapshotId ?? "");
       outcome = { raceA: a.status, raceB: b.status };
     } else if (e.shard === 1) {
       // commit lands, owner record lost (crash) → rerun must only record
-      const first = await exportShard(e, store, appender(), { skipRecord: true });
-      const rerun = await exportShard(e, store, appender());
+      const first = await exportShard(e, store, appender(), { skipRecord: true, writer: WRITER });
+      const rerun = await exportShard(e, store, appender(), { writer: WRITER });
       outcome = { first: first?.append?.status, rerunAfterLostRecord: rerun?.append?.status, exportedSeq: rerun?.exportedSeq };
-    } else outcome = { single: (await exportShard(e, store, appender()))?.append?.status };
+    } else outcome = { single: (await exportShard(e, store, appender(), { writer: WRITER }))?.append?.status };
     exports.push({ shard: e.shard, outcome, exportedSeq: e.state.exportedSeq });
   }
   results.export = { exports, ms: Math.round(performance.now() - te0), sstReads: { ...store.counts } };
@@ -228,16 +232,16 @@ async function bulk(table: string, n: number) {
     const m = Math.min(chunk, n - done);
     const rows = [];
     for (let i = 0; i < m; i++) rows.push({ ...gen.next().value!, _shard: 0, _seq: done + i + 1 });
-    const r = await app.append(toColumns(rows), { sortBy: ["team_id", "timestamp"], maxRowsPerFile: 2_000_000 });
+    const r = await app.append(toColumns(rows), { sortBy: ["team_id", "timestamp"], maxRowsPerFile: 2_000_000, writer: WRITER });
     done += m;
     files += r.files;
     console.error(JSON.stringify({ written: done, files, s: +((performance.now() - t0) / 1000).toFixed(1) }));
   }
-  results[`bulk_${table}`] = { events: n, seconds: Math.round((performance.now() - t0) / 1000), files, writer: "TypeScript (src/lake)" };
+  results[`bulk_${table}`] = { events: n, seconds: Math.round((performance.now() - t0) / 1000), files, writer: WRITER ? "Rust→wasm parquet + zstd3" : "TypeScript (gzip)" };
   save();
 }
 
-const [cmd, a1, a2] = process.argv.slice(2);
+const [cmd, a1, a2] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const num = (s: string | undefined, d: number) => Number((s ?? "").replace(/^n=/, "") || d);
 if (cmd === "e2e") await e2e(num(a1, 1_000_000));
 else if (cmd === "bulk") await bulk(a1!, num(a2, 10_000_000));
