@@ -137,3 +137,15 @@ remain. This baseline avoids that cost.
 - **No eventual-consistency or network effects.** The emulator does not model
   them. These numbers do not validate R2's production conditional-write
   behavior.
+
+## D. Saturation sweep (`pnpm max-throughput`, measured locally)
+
+Closed-loop clients; 4 s measured window per cell (0.5 s warm-up); concurrency raised until two steps add < 5%. Raw: `results/max-throughput.json`.
+
+| workload | peak | at | p50 / p99 ms | machine CPU busy |
+|---|---:|---|---|---:|
+| point writes | **1,335 writes/s** | 1 shard, c=64, 10 ms window (2 ms window: 1,210/s at c=256) | 40 / 114 | 9% |
+| 10-op atomic batches | **704 batches/s ≈ 7,040 keys/s** | 4 shards, c=256, 10 ms window | 203 / 294 | 9% |
+| owner point reads (warm) | **3,816 reads/s** | 4 shards, c=32 | 6.9 / 59 | 13% |
+
+Spreading writes over 2 or 4 shards did not raise the ceiling (peaks 1,068/s and 1,056/s), and beyond the peak throughput fell while p99 climbed. With machine CPU at ~10% of 16 cores and the single workerd main thread observed in uninterruptible disk wait (`D` state), the limit is the local emulator's single-threaded runtime doing synchronous storage I/O (DO SQLite + the local R2 simulator's SQLite/blob files), not this engine's per-shard commit chain and not the CPU. On Cloudflare each Durable Object runs independently, so these numbers say nothing about production per-shard or multi-shard throughput.

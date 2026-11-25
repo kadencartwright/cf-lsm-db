@@ -20,7 +20,8 @@
     "restart-check": "node --import tsx scripts/restart.ts",
     "bench": "node --import tsx scripts/bench.ts",
     "reset": "node -e \"for (const d of ['.alchemy','.local']) require('fs').rmSync(d,{recursive:true,force:true})\"",
-    "deploy": "node -e \"console.error('cloudflare-slate is local-only; deploy is intentionally unsupported'); process.exit(1)\""
+    "deploy": "node -e \"console.error('cloudflare-slate is local-only; deploy is intentionally unsupported'); process.exit(1)\"",
+    "max-throughput": "node --import tsx scripts/max-throughput.ts"
   },
   "dependencies": {
     "effect": "4.1.4"
