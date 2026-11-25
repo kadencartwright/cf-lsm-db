@@ -61,7 +61,7 @@ async function duck(): Promise<{ c: DuckDBConnection; stats: { requests: number;
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
   const port = (srv.address() as { port: number }).port;
-  const db = await DuckDBInstance.create(":memory:", { threads: "8" });
+  const db = await DuckDBInstance.create(":memory:", { threads: process.env.DUCK_THREADS ?? "8" });
   const c = await db.connect();
   await c.run("LOAD httpfs; LOAD iceberg; LOAD avro;");
   for (const opt of ["SET enable_external_file_cache = false", "SET parquet_metadata_cache = false", "SET enable_http_metadata_cache = false"]) await c.run(opt).catch(() => undefined);
@@ -399,7 +399,7 @@ async function layout(n: number, batch: number) {
 const compute = () => new LakeComputeClient(process.env.COMPUTE_URL ?? "http://127.0.0.1:15051", { token: process.env.COMPUTE_TOKEN ?? "local-compute-token" });
 const DAY_US = 86_400_000_000;
 const tsLit = (us: number) => `arrow_cast(${us}, 'Timestamp(Microsecond, Some("UTC"))')`;
-const RUST_Q: Record<string, { days: number; sql: (since: string) => string }> = {
+const RUST_Q: Record<string, { days: number; sql: (since: string) => string; setup?: (since: string) => string[] }> = {
   trends_pageviews_daily_30d: { days: 30, sql: (since) => `SELECT date_trunc('day', timestamp) d, count(*) c FROM events WHERE team_id = $team AND event = '$pageview' AND timestamp >= ${since} GROUP BY 1 ORDER BY 1` },
   trends_pageviews_daily_7d: { days: 7, sql: (since) => `SELECT date_trunc('day', timestamp) d, count(*) c FROM events WHERE team_id = $team AND event = '$pageview' AND timestamp >= ${since} GROUP BY 1 ORDER BY 1` },
   unique_users_by_browser_30d: { days: 30, sql: (since) => `SELECT browser, count(DISTINCT distinct_id) u FROM events WHERE team_id = $team AND timestamp >= ${since} GROUP BY 1 ORDER BY 2 DESC` },
@@ -407,6 +407,15 @@ const RUST_Q: Record<string, { days: number; sql: (since: string) => string }> =
     days: 30,
     sql: (since) => `WITH e AS (SELECT distinct_id, event, timestamp ts FROM events WHERE team_id = $team AND timestamp >= ${since} AND event IN ('$pageview','signup_started','signup_completed')),
       s1 AS (SELECT distinct_id, min(ts) t1 FROM e WHERE event = '$pageview' GROUP BY 1),
+      s2 AS (SELECT s1.distinct_id, t1, min(e.ts) t2 FROM s1 JOIN e USING (distinct_id) WHERE e.event = 'signup_started' AND e.ts > t1 AND e.ts <= t1 + INTERVAL '1 hour' GROUP BY 1, 2),
+      s3 AS (SELECT s2.distinct_id FROM s2 JOIN e USING (distinct_id) WHERE e.event = 'signup_completed' AND e.ts > t2 AND e.ts <= t1 + INTERVAL '1 hour' GROUP BY 1)
+      SELECT (SELECT count(*) FROM s1) a, (SELECT count(*) FROM s2) b, (SELECT count(*) FROM s3) c`,
+  },
+  // Same funnel, but the shared `e` is scanned once into a session table (DataFusion does not materialize CTEs).
+  funnel_3step_1h_30d_materialized: {
+    days: 30,
+    setup: (since) => [`CREATE TABLE e AS SELECT distinct_id, event, timestamp ts FROM events WHERE team_id = $team AND timestamp >= ${since} AND event IN ('$pageview','signup_started','signup_completed')`],
+    sql: () => `WITH s1 AS (SELECT distinct_id, min(ts) t1 FROM e WHERE event = '$pageview' GROUP BY 1),
       s2 AS (SELECT s1.distinct_id, t1, min(e.ts) t2 FROM s1 JOIN e USING (distinct_id) WHERE e.event = 'signup_started' AND e.ts > t1 AND e.ts <= t1 + INTERVAL '1 hour' GROUP BY 1, 2),
       s3 AS (SELECT s2.distinct_id FROM s2 JOIN e USING (distinct_id) WHERE e.event = 'signup_completed' AND e.ts > t2 AND e.ts <= t1 + INTERVAL '1 hour' GROUP BY 1)
       SELECT (SELECT count(*) FROM s1) a, (SELECT count(*) FROM s2) b, (SELECT count(*) FROM s3) c`,
@@ -445,11 +454,12 @@ async function queryRust(table: string, teams: { label: string; teamId: number; 
         })
         ;
       const sql = q.sql(tsLit(sinceUs)).replaceAll("$team", String(t.teamId));
+      const setup = (q.setup?.(tsLit(sinceUs)) ?? []).map((x) => x.replaceAll("$team", String(t.teamId)));
       const runs = [];
       let res: Awaited<ReturnType<LakeComputeClient["query"]>> | undefined;
       for (let i = 0; i < 3; i++) {
         const t0 = performance.now();
-        res = await c.query(sql, [{ name: "events", schema, parquetPaths: paths.map((f) => f.path), parquetSizes: paths.map((f) => f.bytes) }]);
+        res = await c.query(sql, [{ name: "events", schema, parquetPaths: paths.map((f) => f.path), parquetSizes: paths.map((f) => f.bytes) }], setup);
         runs.push({ ms: +(performance.now() - t0).toFixed(1), serviceMs: +res.stats.ms.toFixed(1), s3Bytes: res.stats.io.getBytes, s3Requests: res.stats.io.getRequests + res.stats.io.headRequests, rowGroupsPruned: res.stats.rowGroupsPruned, rowGroupsMatched: res.stats.rowGroupsMatched });
       }
       const rows = res!.rows.map((r) => res!.columns.map((k) => r[k]));
@@ -493,6 +503,33 @@ async function computeLayout(n: number, batch: number) {
   save();
   console.error(JSON.stringify(results[`compute_layout_${n}`].sameResults));
 }
+/**
+ * Controlled engine comparison on existing tables (one before-compaction, one after):
+ * DuckDB threads (DUCK_THREADS) and the container's CPUs / TARGET_PARTITIONS are set by
+ * the caller; results land in results.engine_compare[label].
+ */
+async function engineCompare(before: string, after: string, label: string, engines: string[]) {
+  const out: Record<string, unknown> = { at: new Date().toISOString(), duckThreads: process.env.DUCK_THREADS ?? "8", computeCpus: process.env.COMPUTE_CPUS ?? null, targetPartitions: process.env.TARGET_PARTITIONS ?? null };
+  const tables = { before, after };
+  const ref = results[`engine_ref_${after}`] ?? (results[`engine_ref_${after}`] = await query(after, `engine_ref_${after}`));
+  const teams = ref.queries.filter((q: any) => q.query === "trends_pageviews_daily_30d").map((q: any) => ({ label: q.team, teamId: q.teamId, teamEvents: q.teamEvents }));
+  const expected = Object.fromEntries(ref.queries.map((q: any) => [`${q.team}/${q.query}`, q.result]));
+  for (const [stage, table] of Object.entries(tables)) {
+    if (engines.includes("duckdb")) {
+      const d = await query(table, `engine_tmp_duck`);
+      out[`duckdb_${stage}`] = d.queries.map((q: any) => ({ team: q.team, query: q.query, ...brief(q), same: q.result === expected[`${q.team}/${q.query}`] }));
+    }
+    if (engines.includes("datafusion")) {
+      const r = await queryRust(table, teams, `engine_tmp_df`);
+      out[`datafusion_${stage}`] = r.queries.map((q: any) => ({ team: q.team, query: q.query, ...brief(q), same: q.result === expected[`${q.team}/${q.query.replace("_materialized", "")}`] }));
+    }
+  }
+  delete results.engine_tmp_duck;
+  delete results.engine_tmp_df;
+  results.engine_compare ??= {};
+  results.engine_compare[label] = out;
+  save();
+}
 const brief = (q: any) => ({ coldMs: q.runs[0].ms, bestMs: Math.min(...q.runs.map((r: any) => r.ms)), s3MiB: +(q.runs[0].s3Bytes / 2 ** 20).toFixed(2), s3Requests: q.runs[0].s3Requests, ...(q.filesSent !== undefined ? { filesSent: q.filesSent, rowGroupsPruned: q.runs[0].rowGroupsPruned } : {}) });
 
 const [cmd, a1, a2] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
@@ -501,5 +538,6 @@ if (cmd === "e2e") await e2e(num(a1, 1_000_000));
 else if (cmd === "bulk") await bulk(a1!, num(a2, 10_000_000));
 else if (cmd === "query") await query(a1!);
 else if (cmd === "layout") await layout(num(a1, 10_000_000), num(a2, 250_000));
+else if (cmd === "engine-compare") await engineCompare(a1!, a2!, process.argv.find((a) => a.startsWith("--label="))?.slice(8) ?? "default", (process.argv.find((a) => a.startsWith("--engines="))?.slice(10) ?? "duckdb,datafusion").split(","));
 else if (cmd === "compute-layout") await computeLayout(num(a1, 10_000_000), num(a2, 250_000));
 else throw new Error("usage: e2e [n] | bulk <table> <n> | query <table> | layout [n] [exportBatchRows] | compute-layout [n] [exportBatchRows]");

@@ -70,6 +70,9 @@ message Source {
 message QueryRequest {
   string sql = 1;
   repeated Source sources = 2;
+  // Statements run first in the same session, e.g. CREATE TEMP TABLE x AS SELECT ...
+  // to materialize a sub-result that the main query reads several times.
+  repeated string setup = 3;
 }
 
 message QueryStats {

@@ -23,6 +23,12 @@ use crate::store::{split_uri, Counters, Counting, Stores};
 /// A session whose object stores (one per bucket in `uris`) count this request's I/O.
 pub fn session<'a>(stores: &Stores, counters: &Arc<Counters>, uris: impl Iterator<Item = &'a String>, sizes: &[(String, u64)]) -> Result<SessionContext, String> {
     let mut cfg = SessionConfig::new();
+    // DataFusion defaults target_partitions to the core count, which is also how many
+    // Parquet byte ranges it fetches at once. Scans here wait on object-store latency,
+    // not CPU: on 2 vCPU, 16 partitions made every query 2-4x faster (engine-compare).
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    let n = std::env::var("TARGET_PARTITIONS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or((8 * cores).max(16));
+    cfg = cfg.with_target_partitions(n);
     // Plain Utf8 (not Utf8View) so Parquet and NDJSON sources share one schema.
     cfg.options_mut().execution.parquet.schema_force_view_types = false;
     cfg.options_mut().execution.parquet.pushdown_filters = true;
@@ -94,6 +100,9 @@ pub async fn run(stores: Arc<Stores>, req: QueryRequest, tx: mpsc::Sender<Result
             df = df.union(p).map_err(|e| e.to_string())?;
         }
         ctx.register_table(s.name.as_str(), df.into_view()).map_err(|e| e.to_string())?;
+    }
+    for st in &req.setup {
+        ctx.sql(st).await.map_err(|e| format!("setup: {e}"))?.collect().await.map_err(|e| format!("setup: {e}"))?;
     }
     let df = ctx.sql(&req.sql).await.map_err(|e| e.to_string())?;
     let columns: Vec<String> = df.schema().fields().iter().map(|f| f.name().clone()).collect();

@@ -191,3 +191,60 @@ bounds, and sends file paths and sizes. That costs 41–72 metadata GETs and
 - **RustFS ran out of file descriptors** (nofile 1024) under DataFusion's
   concurrent ranged reads and returned 500s. The stack now starts RustFS with
   `--ulimit nofile=1048576`.
+
+## Closing the DataFusion gap (`pnpm lake engine-compare`, `results/lake.json` → `engine_compare`)
+
+The first comparison set DuckDB (8 threads) against DataFusion (2 vCPU, default
+settings). A controlled matrix ran the same tables (`cmprust_mww72dz8` before
+compaction, `cmprust_mww7vjf1` after) with:
+
+- DuckDB at 8 and 2 threads;
+- DataFusion at 2 and 8 vCPU, each with default and raised `target_partitions`.
+
+Every result matched DuckDB's (full normalised results).
+
+**Cause 1: read concurrency, not the engine.**
+
+- DataFusion's `target_partitions` defaults to the core count. That is also how
+  many Parquet byte ranges it fetches in parallel, so on 2 vCPU it read 2 at a
+  time.
+- These scans wait on object-store latency, not CPU.
+- Raising it to 16 on the same 2 vCPU made every query 2–4× faster.
+- The service now defaults to `max(16, 8 × cores)`. `TARGET_PARTITIONS`
+  overrides it.
+
+**Cause 2: CTEs are not materialized.**
+
+- DataFusion inlines the funnel's `e` CTE at every reference: 3,631 requests vs
+  481 for trends.
+- DuckDB reads it once (553 requests, the same as its trends query).
+- `Query.setup` statements now run first in the same session. The funnel uses
+  `CREATE TABLE e AS SELECT …` and the main query reads `e`, which brings it to
+  631 requests.
+
+Best-of-3 latency in ms. DataFusion runs in the 2-vCPU container with the new
+default. DuckDB runs in Node.
+
+| stage, team, query | DuckDB 8 threads | DuckDB 2 threads | DataFusion 2 vCPU, old default | **DataFusion 2 vCPU, new default** |
+|---|---:|---:|---:|---:|
+| after, median, trends 30d | 88 | 238 | 131 | **47** |
+| after, median, unique users | 110 | 249 | 126 | **50** |
+| after, median, funnel | 97 | 222 | 466 | **62** (materialized) |
+| after, biggest, trends 30d | 273 | 639 | 557 | **169** |
+| after, biggest, funnel | 251 | 653 | 1,827 | **250** (materialized) |
+| before, median, trends 30d | 1,521 | 4,713 | 2,709 | **849** |
+| before, biggest, funnel | 1,415 | 4,858 | 10,977 | **1,129** (materialized) |
+
+**What this shows**
+
+- With the new default, DataFusion on 2 vCPU matches or beats DuckDB on 8
+  threads for every query, before and after compaction.
+- Its request counts are lower or equal: on R2, requests are the cost.
+- Giving it 8 vCPU adds little (for example 47 → 43 ms), so 2 vCPU is the right
+  size for this workload.
+- DuckDB at 2 threads is 2–3× slower than at 8. The original comparison
+  (2 vCPU vs 8 threads) was unequal.
+
+**Caveat:** RustFS is local, with sub-millisecond latency. R2's per-request
+latency is tens of milliseconds, so concurrency matters more there, and the
+right `target_partitions` should be measured against R2.

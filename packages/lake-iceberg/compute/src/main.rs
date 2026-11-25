@@ -135,6 +135,7 @@ mod tests {
         let req = QueryRequest {
             sql: "SELECT team_id, count(*) c, count(name) named, min(ts) first FROM t GROUP BY 1 ORDER BY 1".into(),
             sources: vec![Source { name: "t".into(), iceberg_schema_json: SCHEMA.into(), parquet_paths: vec![], ndjson: rows.into_bytes(), parquet_sizes: vec![] }],
+            setup: vec![],
         };
         let mut s = c.query(req).await.unwrap().into_inner();
         let mut out = Vec::new();
@@ -164,9 +165,9 @@ mod tests {
         let mut c = LakeComputeClient::connect(url).await.unwrap();
         let e = c.health(HealthRequest {}).await;
         assert!(e.is_ok(), "health is unauthenticated");
-        let e = c.query(QueryRequest { sql: "SELECT 1".into(), sources: vec![] }).await.unwrap_err();
+        let e = c.query(QueryRequest { sql: "SELECT 1".into(), sources: vec![], setup: vec![] }).await.unwrap_err();
         assert_eq!(e.code(), tonic::Code::Unauthenticated);
-        let mut r = tonic::Request::new(QueryRequest { sql: "SELEC nope".into(), sources: vec![] });
+        let mut r = tonic::Request::new(QueryRequest { sql: "SELEC nope".into(), sources: vec![], setup: vec![] });
         r.metadata_mut().insert("authorization", "Bearer t0k".parse().unwrap());
         let mut s = c.query(r).await.unwrap().into_inner();
         let e = s.message().await.unwrap_err();

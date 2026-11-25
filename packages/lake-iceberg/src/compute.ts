@@ -79,8 +79,10 @@ export class LakeComputeClient {
     };
   }
 
-  async query(sql: string, sources: QuerySource[]): Promise<QueryResponse> {
+  /** `setup` statements run first in the same session (e.g. CREATE TEMP TABLE … AS SELECT to scan once). */
+  async query(sql: string, sources: QuerySource[], setup: string[] = []): Promise<QueryResponse> {
     const w = new Writer().string(1, sql);
+    for (const st of setup) w.string(3, st);
     for (const s of sources) {
       const sw = new Writer().string(1, s.name).string(2, JSON.stringify(s.schema));
       for (const p of s.parquetPaths ?? []) sw.string(3, p);

@@ -149,7 +149,8 @@ function computeUp() {
   const memMb = Number(process.env.COMPUTE_MEMORY_MB ?? 8192);
   docker("run", "-d", "--name", COMPUTE, "--network", NET, "-p", "127.0.0.1:15051:50051", "--cpus", cpus, "--memory", `${memMb}m`,
     "-e", `S3_ENDPOINT=http://${RUSTFS}:9000`, "-e", "S3_ACCESS_KEY_ID=slatelocal", "-e", "S3_SECRET_ACCESS_KEY=slatelocalsecret",
-    "-e", `MEMORY_LIMIT_MB=${Math.floor(memMb * 0.75)}`, "-e", "COMPUTE_TOKEN=local-compute-token", COMPUTE_IMAGE);
+    "-e", `MEMORY_LIMIT_MB=${Math.floor(memMb * 0.75)}`, "-e", "COMPUTE_TOKEN=local-compute-token",
+    ...(process.env.TARGET_PARTITIONS ? ["-e", `TARGET_PARTITIONS=${process.env.TARGET_PARTITIONS}`] : []), COMPUTE_IMAGE);
   console.error(`lake-compute up on 127.0.0.1:15051 (${cpus} vCPU, ${memMb} MiB)`);
 }
 
