@@ -26,7 +26,8 @@
     "rivet:up": "node --import tsx scripts/rivet.ts up",
     "rivet:down": "node --import tsx scripts/rivet.ts down",
     "rivet:bench": "node --import tsx scripts/rivet-bench.ts",
-    "rivet:max": "node --import tsx scripts/rivet-max.ts"
+    "rivet:max": "node --import tsx scripts/rivet-max.ts",
+    "analytics": "node --import tsx scripts/analytics.ts"
   },
   "dependencies": {
     "effect": "4.1.4"

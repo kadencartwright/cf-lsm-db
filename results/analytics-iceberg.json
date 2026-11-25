@@ -1,0 +1,1331 @@
+{
+  "ingest": {
+    "events": 1000000,
+    "requests": 20003,
+    "eventsPerSec": 16820,
+    "ms": 59453,
+    "perShard": [
+      187603,
+      178861,
+      403033,
+      230503
+    ],
+    "r2": {
+      "get": 8,
+      "rangeGet": 0,
+      "head": 0,
+      "put": 4287,
+      "putIfAbsent": 4222,
+      "putIfAbsentConflict": 0,
+      "list": 8,
+      "delete": 0,
+      "deletedKeys": 0,
+      "bytesRead": 0,
+      "bytesWritten": 1194495856,
+      "classA": 8517,
+      "classB": 8
+    },
+    "commits": 4158,
+    "avgGroup": [
+      3.6,
+      3.5,
+      8,
+      4.6
+    ]
+  },
+  "export": {
+    "exports": [
+      {
+        "shard": 0,
+        "from": 1,
+        "upTo": 3753,
+        "rows": 187603,
+        "tables": 14,
+        "outcome": {
+          "raceA": {
+            "status": "already-committed",
+            "snapshotId": "7895622063612033333",
+            "rows": 0,
+            "attempts": 2
+          },
+          "raceB": {
+            "status": "committed",
+            "snapshotId": "7895622063612033333",
+            "rows": 187603,
+            "attempts": 1,
+            "ms": 2395
+          }
+        },
+        "exportedSeq": 3753
+      },
+      {
+        "shard": 1,
+        "from": 1,
+        "upTo": 3578,
+        "rows": 178861,
+        "tables": 13,
+        "outcome": {
+          "first": {
+            "status": "committed",
+            "snapshotId": "101151972865019147",
+            "rows": 178861,
+            "attempts": 1,
+            "ms": 1372
+          },
+          "rerunAfterLostRecord": {
+            "status": "already-committed",
+            "snapshotId": "101151972865019147",
+            "rows": 0,
+            "attempts": 1
+          }
+        },
+        "exportedSeq": 3578
+      },
+      {
+        "shard": 2,
+        "from": 1,
+        "upTo": 8061,
+        "rows": 403033,
+        "tables": 29,
+        "outcome": {
+          "single": {
+            "status": "committed",
+            "snapshotId": "2791337148583658576",
+            "rows": 403033,
+            "attempts": 1,
+            "ms": 1418
+          }
+        },
+        "exportedSeq": 8061
+      },
+      {
+        "shard": 3,
+        "from": 1,
+        "upTo": 4611,
+        "rows": 230503,
+        "tables": 17,
+        "outcome": {
+          "single": {
+            "status": "committed",
+            "snapshotId": "7071753802889594460",
+            "rows": 230503,
+            "attempts": 1,
+            "ms": 1394
+          }
+        },
+        "exportedSeq": 4611
+      }
+    ],
+    "r2Reads": {
+      "get": 0,
+      "rangeGet": 702,
+      "head": 0,
+      "put": 0,
+      "putIfAbsent": 4,
+      "putIfAbsentConflict": 0,
+      "list": 0,
+      "delete": 0,
+      "deletedKeys": 0,
+      "bytesRead": 615643524,
+      "bytesWritten": 919,
+      "classA": 4,
+      "classB": 702
+    }
+  },
+  "verify": {
+    "rows": 1000000,
+    "distinct": 1000000,
+    "perShard": [
+      187603,
+      178861,
+      403033,
+      230503
+    ],
+    "snapshots": 4,
+    "expected": 1000000,
+    "expectedPerShard": [
+      187603,
+      178861,
+      403033,
+      230503
+    ],
+    "exactlyOnce": true
+  },
+  "kvBaseline": {
+    "query": "trends_pageviews_daily_30d (KV scan, team 1)",
+    "ms": 118316,
+    "rowsScanned": 233696,
+    "days": 31,
+    "r2": {
+      "get": 0,
+      "rangeGet": 32072,
+      "head": 0,
+      "put": 0,
+      "putIfAbsent": 0,
+      "putIfAbsentConflict": 0,
+      "list": 0,
+      "delete": 0,
+      "deletedKeys": 0,
+      "bytesRead": 146661614,
+      "bytesWritten": 0,
+      "classA": 0,
+      "classB": 32072
+    }
+  },
+  "query_events_e2e_20000_mwvi03fs": {
+    "summary": {
+      "table": "events_e2e_20000_mwvi03fs",
+      "rows": 20000,
+      "teams": 100,
+      "bigTeam": {
+        "team": 1,
+        "events": 4625
+      },
+      "medianTeam": {
+        "team": 57,
+        "events": 63
+      }
+    },
+    "size": {
+      "dataFiles": 155,
+      "dataBytes": 1687833,
+      "metadataFiles": 14,
+      "metadataBytes": 103162
+    },
+    "queries": [
+      {
+        "table": "events_e2e_20000_mwvi03fs",
+        "team": "big",
+        "teamEvents": 4625,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 8.9,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 9.4,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 9.3,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 25), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 48), (datetime.datetime(2026, 9, 23, 0, 0, tzinfo="
+      },
+      {
+        "table": "events_e2e_20000_mwvi03fs",
+        "team": "big",
+        "teamEvents": 4625,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 8.6,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 8.1,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 8.2,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 18), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 62), (datetime.datetime(2026, 10, 16, 0, 0, tzin"
+      },
+      {
+        "table": "events_e2e_20000_mwvi03fs",
+        "team": "big",
+        "teamEvents": 4625,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 9.4,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 8.7,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 8.9,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Chrome', 795), ('Mobile Safari', 793), ('Edge', 761)]"
+      },
+      {
+        "table": "events_e2e_20000_mwvi03fs",
+        "team": "big",
+        "teamEvents": 4625,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 10.6,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 9.8,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 9.1,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(1820, 0, 0)]"
+      },
+      {
+        "table": "events_e2e_20000_mwvi03fs",
+        "team": "median",
+        "teamEvents": 63,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 10.8,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 10.4,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 10,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          }
+        ],
+        "resultRows": 15,
+        "sample": "[(datetime.datetime(2026, 9, 23, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 3), (datetime.datetime(2026, 9, 25, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1), (datetime.datetime(2026, 9, 26, 0, 0, tzinfo=<S"
+      },
+      {
+        "table": "events_e2e_20000_mwvi03fs",
+        "team": "median",
+        "teamEvents": 63,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 8.5,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 7.8,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 8,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          }
+        ],
+        "resultRows": 2,
+        "sample": "[(datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1), (datetime.datetime(2026, 10, 17, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1)]"
+      },
+      {
+        "table": "events_e2e_20000_mwvi03fs",
+        "team": "median",
+        "teamEvents": 63,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 9.5,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 10.5,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 11.1,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Mobile Safari', 13), ('Safari', 13), ('Chrome iOS', 12)]"
+      },
+      {
+        "table": "events_e2e_20000_mwvi03fs",
+        "team": "median",
+        "teamEvents": 63,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 10.9,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 11.6,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          },
+          {
+            "ms": 12.1,
+            "s3Bytes": 0,
+            "s3Requests": 0
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(23, 0, 0)]"
+      }
+    ]
+  },
+  "query_events_e2e_mwvi113w": {
+    "summary": {
+      "setupS3": {
+        "requests": 506,
+        "gets": 506,
+        "bytes": 11516072
+      },
+      "table": "events_e2e_mwvi113w",
+      "rows": 1000000,
+      "teams": 100,
+      "bigTeam": {
+        "team": 1,
+        "events": 233696
+      },
+      "medianTeam": {
+        "team": 52,
+        "events": 3013
+      }
+    },
+    "size": {
+      "dataFiles": 155,
+      "dataBytes": 34220795,
+      "metadataFiles": 15,
+      "metadataBytes": 106410
+    },
+    "queries": [
+      {
+        "table": "events_e2e_mwvi113w",
+        "team": "big",
+        "teamEvents": 233696,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 2091.1,
+            "s3Bytes": 3493533,
+            "s3Requests": 129
+          },
+          {
+            "ms": 2115.7,
+            "s3Bytes": 3493533,
+            "s3Requests": 129
+          },
+          {
+            "ms": 1293.7,
+            "s3Bytes": 3493533,
+            "s3Requests": 129
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1314), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 3138), (datetime.datetime(2026, 9, 23, 0, 0, tzi"
+      },
+      {
+        "table": "events_e2e_mwvi113w",
+        "team": "big",
+        "teamEvents": 233696,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 1076.9,
+            "s3Bytes": 938703,
+            "s3Requests": 37
+          },
+          {
+            "ms": 1083.2,
+            "s3Bytes": 938703,
+            "s3Requests": 37
+          },
+          {
+            "ms": 64.9,
+            "s3Bytes": 938703,
+            "s3Requests": 37
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1238), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 3077), (datetime.datetime(2026, 10, 16, 0, 0, "
+      },
+      {
+        "table": "events_e2e_mwvi113w",
+        "team": "big",
+        "teamEvents": 233696,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 1429,
+            "s3Bytes": 5090540,
+            "s3Requests": 160
+          },
+          {
+            "ms": 401.3,
+            "s3Bytes": 5090540,
+            "s3Requests": 160
+          },
+          {
+            "ms": 1450.6,
+            "s3Bytes": 5090540,
+            "s3Requests": 160
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Edge', 26609), ('Chrome', 26571), ('Mobile Safari', 26506)]"
+      },
+      {
+        "table": "events_e2e_mwvi113w",
+        "team": "big",
+        "teamEvents": 233696,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 266.2,
+            "s3Bytes": 5078279,
+            "s3Requests": 129
+          },
+          {
+            "ms": 1325.4,
+            "s3Bytes": 5078279,
+            "s3Requests": 129
+          },
+          {
+            "ms": 470.5,
+            "s3Bytes": 5078279,
+            "s3Requests": 129
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(40476, 7, 0)]"
+      },
+      {
+        "table": "events_e2e_mwvi113w",
+        "team": "median",
+        "teamEvents": 3013,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 336.7,
+            "s3Bytes": 3639804,
+            "s3Requests": 315
+          },
+          {
+            "ms": 3170.2,
+            "s3Bytes": 3639804,
+            "s3Requests": 315
+          },
+          {
+            "ms": 522.7,
+            "s3Bytes": 3639804,
+            "s3Requests": 315
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 19), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 45), (datetime.datetime(2026, 9, 23, 0, 0, tzinfo="
+      },
+      {
+        "table": "events_e2e_mwvi113w",
+        "team": "median",
+        "teamEvents": 3013,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 1221.1,
+            "s3Bytes": 988988,
+            "s3Requests": 85
+          },
+          {
+            "ms": 2138.9,
+            "s3Bytes": 988988,
+            "s3Requests": 85
+          },
+          {
+            "ms": 2068.6,
+            "s3Bytes": 988988,
+            "s3Requests": 85
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 12), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 34), (datetime.datetime(2026, 10, 16, 0, 0, tzin"
+      },
+      {
+        "table": "events_e2e_mwvi113w",
+        "team": "median",
+        "teamEvents": 3013,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 1503,
+            "s3Bytes": 4247063,
+            "s3Requests": 346
+          },
+          {
+            "ms": 490.3,
+            "s3Bytes": 4247063,
+            "s3Requests": 346
+          },
+          {
+            "ms": 1078.9,
+            "s3Bytes": 4247063,
+            "s3Requests": 346
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Safari', 361), ('Firefox', 355), ('Mobile Safari', 354)]"
+      },
+      {
+        "table": "events_e2e_mwvi113w",
+        "team": "median",
+        "teamEvents": 3013,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 1322.6,
+            "s3Bytes": 7468480,
+            "s3Requests": 408
+          },
+          {
+            "ms": 1913.3,
+            "s3Bytes": 7468480,
+            "s3Requests": 408
+          },
+          {
+            "ms": 2118.6,
+            "s3Bytes": 7468480,
+            "s3Requests": 408
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(544, 0, 0)]"
+      }
+    ]
+  },
+  "bulk_events_10m": {
+    "events": 10000000,
+    "seconds": 78
+  },
+  "query_events_10m": {
+    "summary": {
+      "setupS3": {
+        "requests": 632,
+        "gets": 632,
+        "bytes": 85620097
+      },
+      "table": "events_10m",
+      "rows": 10000000,
+      "teams": 100,
+      "bigTeam": {
+        "team": 1,
+        "events": 2336134
+      },
+      "medianTeam": {
+        "team": 51,
+        "events": 31078
+      }
+    },
+    "size": {
+      "dataFiles": 155,
+      "dataBytes": 297747675,
+      "metadataFiles": 16,
+      "metadataBytes": 129447
+    },
+    "queries": [
+      {
+        "table": "events_10m",
+        "team": "big",
+        "teamEvents": 2336134,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 865.5,
+            "s3Bytes": 86279430,
+            "s3Requests": 626
+          },
+          {
+            "ms": 2086.3,
+            "s3Bytes": 86279430,
+            "s3Requests": 626
+          },
+          {
+            "ms": 2155,
+            "s3Bytes": 86279430,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 12797), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 31163), (datetime.datetime(2026, 9, 23, 0, 0, t"
+      },
+      {
+        "table": "events_10m",
+        "team": "big",
+        "teamEvents": 2336134,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 1257.2,
+            "s3Bytes": 21886556,
+            "s3Requests": 166
+          },
+          {
+            "ms": 1260.7,
+            "s3Bytes": 21886556,
+            "s3Requests": 166
+          },
+          {
+            "ms": 428.7,
+            "s3Bytes": 21886556,
+            "s3Requests": 166
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 12711), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 31427), (datetime.datetime(2026, 10, 16, 0, 0"
+      },
+      {
+        "table": "events_10m",
+        "team": "big",
+        "teamEvents": 2336134,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 1098.4,
+            "s3Bytes": 115150289,
+            "s3Requests": 781
+          },
+          {
+            "ms": 1928.4,
+            "s3Bytes": 115150289,
+            "s3Requests": 781
+          },
+          {
+            "ms": 1984.4,
+            "s3Bytes": 115150289,
+            "s3Requests": 781
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Chrome', 46792), ('Safari', 46791), ('Firefox', 46789)]"
+      },
+      {
+        "table": "events_10m",
+        "team": "big",
+        "teamEvents": 2336134,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 942.3,
+            "s3Bytes": 114824436,
+            "s3Requests": 626
+          },
+          {
+            "ms": 1722.2,
+            "s3Bytes": 114824436,
+            "s3Requests": 626
+          },
+          {
+            "ms": 1767.5,
+            "s3Bytes": 114824436,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(46800, 95, 0)]"
+      },
+      {
+        "table": "events_10m",
+        "team": "median",
+        "teamEvents": 31078,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 1044.4,
+            "s3Bytes": 86279430,
+            "s3Requests": 626
+          },
+          {
+            "ms": 1284.4,
+            "s3Bytes": 86279430,
+            "s3Requests": 626
+          },
+          {
+            "ms": 2156.4,
+            "s3Bytes": 86279430,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 159), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 405), (datetime.datetime(2026, 9, 23, 0, 0, tzinf"
+      },
+      {
+        "table": "events_10m",
+        "team": "median",
+        "teamEvents": 31078,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 2090.2,
+            "s3Bytes": 21886556,
+            "s3Requests": 166
+          },
+          {
+            "ms": 2150.4,
+            "s3Bytes": 21886556,
+            "s3Requests": 166
+          },
+          {
+            "ms": 1261.2,
+            "s3Bytes": 21886556,
+            "s3Requests": 166
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 184), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 396), (datetime.datetime(2026, 10, 16, 0, 0, tz"
+      },
+      {
+        "table": "events_10m",
+        "team": "median",
+        "teamEvents": 31078,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 2095.9,
+            "s3Bytes": 115150289,
+            "s3Requests": 781
+          },
+          {
+            "ms": 979.4,
+            "s3Bytes": 115150289,
+            "s3Requests": 781
+          },
+          {
+            "ms": 2132.3,
+            "s3Bytes": 115150289,
+            "s3Requests": 781
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Chrome', 668), ('Chrome iOS', 668), ('Firefox', 668)]"
+      },
+      {
+        "table": "events_10m",
+        "team": "median",
+        "teamEvents": 31078,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 1653.9,
+            "s3Bytes": 114824436,
+            "s3Requests": 626
+          },
+          {
+            "ms": 2080,
+            "s3Bytes": 114824436,
+            "s3Requests": 626
+          },
+          {
+            "ms": 766.6,
+            "s3Bytes": 114824436,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(668, 1, 0)]"
+      }
+    ]
+  },
+  "bulk_events_10m_r": {
+    "events": 10000000,
+    "seconds": 118
+  },
+  "query_events_10m_r": {
+    "summary": {
+      "setupS3": {
+        "requests": 1822,
+        "gets": 1822,
+        "bytes": 79146043
+      },
+      "table": "events_10m_r",
+      "rows": 10000000,
+      "teams": 100,
+      "bigTeam": {
+        "team": 1,
+        "events": 2336053
+      },
+      "medianTeam": {
+        "team": 51,
+        "events": 31240
+      }
+    },
+    "size": {
+      "dataFiles": 155,
+      "dataBytes": 923203745,
+      "metadataFiles": 16,
+      "metadataBytes": 133289
+    },
+    "queries": [
+      {
+        "table": "events_10m_r",
+        "team": "big",
+        "teamEvents": 2336053,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 2091.5,
+            "s3Bytes": 20013399,
+            "s3Requests": 626
+          },
+          {
+            "ms": 2164.8,
+            "s3Bytes": 20013399,
+            "s3Requests": 626
+          },
+          {
+            "ms": 2088,
+            "s3Bytes": 20013399,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 12753), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 31060), (datetime.datetime(2026, 9, 23, 0, 0, t"
+      },
+      {
+        "table": "events_10m_r",
+        "team": "big",
+        "teamEvents": 2336053,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 1350.6,
+            "s3Bytes": 5120750,
+            "s3Requests": 166
+          },
+          {
+            "ms": 1336.5,
+            "s3Bytes": 5120750,
+            "s3Requests": 166
+          },
+          {
+            "ms": 496.8,
+            "s3Bytes": 5120750,
+            "s3Requests": 166
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 12692), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 31392), (datetime.datetime(2026, 10, 16, 0, 0"
+      },
+      {
+        "table": "events_10m_r",
+        "team": "big",
+        "teamEvents": 2336053,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 1317.5,
+            "s3Bytes": 31120213,
+            "s3Requests": 781
+          },
+          {
+            "ms": 3263.2,
+            "s3Bytes": 31120213,
+            "s3Requests": 781
+          },
+          {
+            "ms": 2256.1,
+            "s3Bytes": 31120213,
+            "s3Requests": 781
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Firefox', 46790), ('Chrome', 46787), ('Chrome iOS', 46787)]"
+      },
+      {
+        "table": "events_10m_r",
+        "team": "big",
+        "teamEvents": 2336053,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 1298.8,
+            "s3Bytes": 31042685,
+            "s3Requests": 626
+          },
+          {
+            "ms": 2081.5,
+            "s3Bytes": 31042685,
+            "s3Requests": 626
+          },
+          {
+            "ms": 1288.2,
+            "s3Bytes": 31042685,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(46800, 96, 1)]"
+      },
+      {
+        "table": "events_10m_r",
+        "team": "median",
+        "teamEvents": 31240,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 1253.9,
+            "s3Bytes": 23481061,
+            "s3Requests": 626
+          },
+          {
+            "ms": 2125.8,
+            "s3Bytes": 23481061,
+            "s3Requests": 626
+          },
+          {
+            "ms": 2067.9,
+            "s3Bytes": 23481061,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 159), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 416), (datetime.datetime(2026, 9, 23, 0, 0, tzinf"
+      },
+      {
+        "table": "events_10m_r",
+        "team": "median",
+        "teamEvents": 31240,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 2108.5,
+            "s3Bytes": 5870854,
+            "s3Requests": 166
+          },
+          {
+            "ms": 1313.9,
+            "s3Bytes": 5870854,
+            "s3Requests": 166
+          },
+          {
+            "ms": 1344,
+            "s3Bytes": 5870854,
+            "s3Requests": 166
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 162), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 413), (datetime.datetime(2026, 10, 16, 0, 0, tz"
+      },
+      {
+        "table": "events_10m_r",
+        "team": "median",
+        "teamEvents": 31240,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 2451.1,
+            "s3Bytes": 27563403,
+            "s3Requests": 781
+          },
+          {
+            "ms": 2434.2,
+            "s3Bytes": 27563403,
+            "s3Requests": 781
+          },
+          {
+            "ms": 2453.8,
+            "s3Bytes": 27563403,
+            "s3Requests": 781
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Firefox', 668), ('Chrome iOS', 668), ('Chrome', 668)]"
+      },
+      {
+        "table": "events_10m_r",
+        "team": "median",
+        "teamEvents": 31240,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 1313.3,
+            "s3Bytes": 27488621,
+            "s3Requests": 626
+          },
+          {
+            "ms": 4298.4,
+            "s3Bytes": 27488621,
+            "s3Requests": 626
+          },
+          {
+            "ms": 4315.1,
+            "s3Bytes": 27488621,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(668, 0, 0)]"
+      }
+    ]
+  },
+  "bulk_events_100m_r": {
+    "events": 100000000,
+    "seconds": 1262
+  },
+  "query_events_100m_r": {
+    "summary": {
+      "setupS3": {
+        "requests": 15676,
+        "gets": 15676,
+        "bytes": 736054212
+      },
+      "table": "events_100m_r",
+      "rows": 100000000,
+      "teams": 100,
+      "bigTeam": {
+        "team": 1,
+        "events": 23381369
+      },
+      "medianTeam": {
+        "team": 51,
+        "events": 308458
+      }
+    },
+    "size": {
+      "dataFiles": 620,
+      "dataBytes": 9162539536,
+      "metadataFiles": 61,
+      "metadataBytes": 675309
+    },
+    "queries": [
+      {
+        "table": "events_100m_r",
+        "team": "big",
+        "teamEvents": 23381369,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 14908.7,
+            "s3Bytes": 198738356,
+            "s3Requests": 6621
+          },
+          {
+            "ms": 15192.2,
+            "s3Bytes": 198738356,
+            "s3Requests": 6621
+          },
+          {
+            "ms": 16253.9,
+            "s3Bytes": 198738356,
+            "s3Requests": 6621
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 126836), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 311659), (datetime.datetime(2026, 9, 23, 0, 0,"
+      },
+      {
+        "table": "events_100m_r",
+        "team": "big",
+        "teamEvents": 23381369,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 3886.2,
+            "s3Bytes": 49013321,
+            "s3Requests": 1641
+          },
+          {
+            "ms": 3671.2,
+            "s3Bytes": 49013321,
+            "s3Requests": 1641
+          },
+          {
+            "ms": 4614.6,
+            "s3Bytes": 49013321,
+            "s3Requests": 1641
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 126788), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 311583), (datetime.datetime(2026, 10, 16, 0,"
+      },
+      {
+        "table": "events_100m_r",
+        "team": "big",
+        "teamEvents": 23381369,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 15935.6,
+            "s3Bytes": 326183678,
+            "s3Requests": 8421
+          },
+          {
+            "ms": 17719.2,
+            "s3Bytes": 326183678,
+            "s3Requests": 8421
+          },
+          {
+            "ms": 15742.7,
+            "s3Bytes": 326183678,
+            "s3Requests": 8421
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Safari', 46800), ('Firefox', 46800), ('Chrome iOS', 46800)]"
+      },
+      {
+        "table": "events_100m_r",
+        "team": "big",
+        "teamEvents": 23381369,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 16109.8,
+            "s3Bytes": 325287996,
+            "s3Requests": 6621
+          },
+          {
+            "ms": 16497.9,
+            "s3Bytes": 325287996,
+            "s3Requests": 6621
+          },
+          {
+            "ms": 16187.9,
+            "s3Bytes": 325287996,
+            "s3Requests": 6621
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(46800, 966, 6)]"
+      },
+      {
+        "table": "events_100m_r",
+        "team": "median",
+        "teamEvents": 308458,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 7544.9,
+            "s3Bytes": 109649479,
+            "s3Requests": 3081
+          },
+          {
+            "ms": 7313.7,
+            "s3Bytes": 109649479,
+            "s3Requests": 3081
+          },
+          {
+            "ms": 7326.8,
+            "s3Bytes": 109649479,
+            "s3Requests": 3081
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1578), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 4098), (datetime.datetime(2026, 9, 23, 0, 0, tzi"
+      },
+      {
+        "table": "events_100m_r",
+        "team": "median",
+        "teamEvents": 308458,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 1929,
+            "s3Bytes": 28425814,
+            "s3Requests": 801
+          },
+          {
+            "ms": 2818,
+            "s3Bytes": 28425814,
+            "s3Requests": 801
+          },
+          {
+            "ms": 2899.1,
+            "s3Bytes": 28425814,
+            "s3Requests": 801
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1665), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 4120), (datetime.datetime(2026, 10, 16, 0, 0, "
+      },
+      {
+        "table": "events_100m_r",
+        "team": "median",
+        "teamEvents": 308458,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 9504.9,
+            "s3Bytes": 123791788,
+            "s3Requests": 3701
+          },
+          {
+            "ms": 9405.2,
+            "s3Bytes": 123791788,
+            "s3Requests": 3701
+          },
+          {
+            "ms": 9373.7,
+            "s3Bytes": 123791788,
+            "s3Requests": 3701
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Safari', 668), ('Chrome', 668), ('Firefox', 668)]"
+      },
+      {
+        "table": "events_100m_r",
+        "team": "median",
+        "teamEvents": 308458,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 8555.6,
+            "s3Bytes": 123482064,
+            "s3Requests": 3081
+          },
+          {
+            "ms": 7444,
+            "s3Bytes": 123482064,
+            "s3Requests": 3081
+          },
+          {
+            "ms": 8610,
+            "s3Bytes": 123482064,
+            "s3Requests": 3081
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(668, 14, 0)]"
+      }
+    ]
+  },
+  "query_events_100m_r_noproxy": {
+    "note": "same DuckDB, direct to RustFS (no counting proxy); latency only",
+    "trends_pageviews_daily": {
+      "bigTeam_30d_ms": 2007,
+      "bigTeam_7d_ms": 564,
+      "team50_30d_ms": 1406,
+      "team50_7d_ms": 490
+    }
+  }
+}

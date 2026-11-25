@@ -51,6 +51,9 @@ export interface ShardState {
   ts: number;
   lastSeq: number;
   flushedSeq: number;
+  /** Highest seq durably exported to the external table format (e.g. Iceberg); optional for older checkpoints. */
+  exportedSeq?: number;
+  exportRef?: string;
   /** Unflushed, live WAL objects ordered by sequence. */
   wals: WalRef[];
   /** Overlapping flush outputs, newest first. */
@@ -78,6 +81,8 @@ export interface CommitRecord {
   compact?: { jobId: string; removeL0: string[]; removeL1: string[]; add: SstRef[] };
   receiptExpire?: string[];
   gc?: { deleted: string[] };
+  /** An export job committed seqs (prev exportedSeq, upTo] to an external table; `ref` = e.g. Iceberg snapshot id. */
+  exported?: { from: number; upTo: number; ref: string };
   snapCreate?: { id: string; expiresAt: number }[];
   snapRenew?: { id: string; expiresAt: number }[];
   snapRelease?: string[];
@@ -194,6 +199,12 @@ export function applyRecord(prev: ShardState, r: CommitRecord, hash: string): Sh
     if (i < 0) fail("expired receipt segment not live");
     s.receipts.splice(i, 1);
     retire(key);
+  }
+  if (r.exported) {
+    const prevExp = s.exportedSeq ?? 0;
+    if (r.exported.from !== prevExp + 1 || r.exported.upTo < r.exported.from || r.exported.upTo > s.flushedSeq) fail("export range must continue the watermark and stay within flushed data");
+    s.exportedSeq = r.exported.upTo;
+    s.exportRef = r.exported.ref;
   }
   if (r.gc) {
     const del = new Set(r.gc.deleted);

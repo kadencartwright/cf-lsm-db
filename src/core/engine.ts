@@ -1037,6 +1037,33 @@ export class ShardEngine {
     return c.length ? Math.max(now, Math.min(...c)) : null;
   }
 
+  // ======================= export to an external table format =======================
+
+  /** Next contiguous flushed seq range to export, with the tables that may contain it. */
+  planExport(maxSeqs = Number.MAX_SAFE_INTEGER) {
+    this.assertAlive();
+    const from = (this.state.exportedSeq ?? 0) + 1;
+    const upTo = Math.min(this.state.flushedSeq, from - 1 + maxSeqs);
+    if (upTo < from) return null;
+    const tables = [...this.state.l0, ...this.state.l1].filter((t) => t.maxSeq >= from && t.minSeq <= upTo);
+    return { shard: this.shard, from, upTo, tables, epoch: this.state.epoch };
+  }
+
+  /** Record a completed export in the commit chain (idempotent for an already-recorded range). */
+  async recordExport(from: number, upTo: number, ref: string) {
+    this.assertAlive();
+    const r = await this.enqueueCommit(
+      (s) => {
+        const prev = s.exportedSeq ?? 0;
+        if (upTo <= prev) return null; // already recorded
+        if (from !== prev + 1) throw err.invalid(`export from ${from} does not continue watermark ${prev}`);
+        return { exported: { from, upTo, ref } };
+      },
+      (s) => s.exportedSeq,
+    );
+    return { exportedSeq: r ?? this.state.exportedSeq ?? 0 };
+  }
+
   status() {
     const s = this.state;
     return {

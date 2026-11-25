@@ -21,6 +21,15 @@ describe("commit chain fold", () => {
     expect(s2.lastSeq).toBe(3);
     expect(() => applyRecord(s2, base({ gen: 3, parent: "h2", wal: { ...wal, first: 5, last: 5 } }), "h3")).toThrow(/gap/);
   });
+  it("export watermark must be contiguous and within flushed data", () => {
+    let s = applyRecord(emptyState(0), base({ claim: { previousEpoch: 0 } }), "h1");
+    s = { ...s, flushedSeq: 10 };
+    expect(() => applyRecord(s, base({ gen: 2, parent: "h1", exported: { from: 2, upTo: 5, ref: "x" } }), "h2")).toThrow(/watermark/);
+    expect(() => applyRecord(s, base({ gen: 2, parent: "h1", exported: { from: 1, upTo: 11, ref: "x" } }), "h2")).toThrow(/watermark/);
+    s = applyRecord(s, base({ gen: 2, parent: "h1", exported: { from: 1, upTo: 6, ref: "snap1" } }), "h2");
+    expect(s.exportedSeq).toBe(6);
+    expect(s.exportRef).toBe("snap1");
+  });
   it("snapshots expire deterministically by commit time", () => {
     let s = applyRecord(emptyState(0), base({ claim: { previousEpoch: 0 } }), "h1");
     s = applyRecord(s, base({ gen: 2, parent: "h1", ts: 10, snapCreate: [{ id: "s", expiresAt: 100 }] }), "h2");
