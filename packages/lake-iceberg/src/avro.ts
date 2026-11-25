@@ -5,6 +5,8 @@
  * primitive types. Schemas are plain Avro JSON (extra attributes such as
  * Iceberg's "field-id" are preserved verbatim in the file header).
  */
+import { Effect } from "effect";
+import { AvroError } from "./errors.ts";
 type Schema = any;
 type Value = any;
 
@@ -232,7 +234,34 @@ export function writeAvroFile(schema: Schema, records: Value[], meta: Record<str
   return w.out();
 }
 
-export async function readAvroFile(b: Uint8Array): Promise<{ schema: Schema; meta: Record<string, string>; records: Value[] }> {
+/** Decode an Avro object container file (null or deflate codec). */
+export const readAvroFile = (b: Uint8Array): Effect.Effect<{ schema: Schema; meta: Record<string, string>; records: Value[] }, AvroError> =>
+  Effect.gen(function* () {
+    const parsed = yield* Effect.try({ try: () => parseHeader(b), catch: avroError });
+    const { r, meta, sync, schema, codec, names } = parsed;
+    const records: Value[] = [];
+    while (r.pos < b.length) {
+      const count = yield* Effect.try({ try: () => r.int(), catch: avroError });
+      let data = yield* Effect.try({ try: () => r.bytes(), catch: avroError });
+      if (codec === "deflate") data = yield* Effect.tryPromise({ try: () => inflateRaw(data), catch: avroError });
+      else if (codec !== "null") return yield* new AvroError({ message: `unsupported avro codec ${codec}` });
+      yield* Effect.try({
+        try: () => {
+          const br = new R(data);
+          for (let i = 0; i < count; i++) records.push(dec(br, schema, names));
+          const s = r.raw(16);
+          for (let i = 0; i < 16; i++) if (s[i] !== sync[i]) throw new Error("avro sync marker mismatch");
+        },
+        catch: avroError,
+      });
+    }
+    return { schema, meta, records };
+  });
+
+const avroError = (e: unknown) => (e instanceof AvroError ? e : new AvroError({ message: String((e as { message?: string })?.message ?? e) }));
+const inflateRaw = async (data: Uint8Array) => new Uint8Array(await new Response(new Blob([data.slice() as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+
+function parseHeader(b: Uint8Array) {
   const r = new R(b);
   for (let i = 0; i < 4; i++) if (r.byte() !== MAGIC[i]) throw new Error("not an avro object container file");
   const meta: Record<string, string> = {};
@@ -246,19 +275,8 @@ export async function readAvroFile(b: Uint8Array): Promise<{ schema: Schema; met
     for (let i = 0; i < n; i++) meta[td.decode(r.bytes())] = td.decode(r.bytes());
   }
   const sync = r.raw(16).slice();
-  const schema = JSON.parse(meta["avro.schema"]!);
+  const schema = JSON.parse(meta["avro.schema"]!) as Schema;
   const codec = meta["avro.codec"] ?? "null";
   const names = collect(schema);
-  const records: Value[] = [];
-  while (r.pos < b.length) {
-    const count = r.int();
-    let data = r.bytes();
-    if (codec === "deflate") data = new Uint8Array(await new Response(new Blob([data.slice() as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
-    else if (codec !== "null") throw new Error(`unsupported avro codec ${codec}`);
-    const br = new R(data);
-    for (let i = 0; i < count; i++) records.push(dec(br, schema, names));
-    const s = r.raw(16);
-    for (let i = 0; i < 16; i++) if (s[i] !== sync[i]) throw new Error("avro sync marker mismatch");
-  }
-  return { schema, meta, records };
+  return { r, meta, sync, schema, codec, names };
 }

@@ -14,18 +14,20 @@
  * The DB never deletes data because a cursor advanced; eviction is a separate,
  * opt-in retention policy the application installs.
  */
-import { type ConsumerPlan, type ObjectStore, readChanges, type Version } from "@slate/lsm-r2-db";
+import { collectPull, type ConsumerPlan, type ObjectStoreShape, type ReadError, readChanges, type Version } from "@slate/lsm-r2-db";
+import { Effect } from "effect";
+import type { LakeIoError } from "./errors.ts";
 import type { AppendOptions, AppendResult, IcebergAppender } from "./iceberg.ts";
 import type { CellValue } from "./parquet.ts";
 
 /** How the exporter talks to one shard's cursor (direct engine calls or owner RPC). */
-export interface CursorPort {
+export interface CursorPort<E = never> {
   shard: number;
   name: string;
-  plan(maxSeqs: number): Promise<ConsumerPlan | null>;
-  advance(from: number, upTo: number, ref: string): Promise<{ seq: number }>;
+  plan(maxSeqs: number): Effect.Effect<ConsumerPlan | null, E>;
+  advance(from: number, upTo: number, ref: string): Effect.Effect<{ seq: number }, E>;
   /** Current cursor seq (for reconciliation). */
-  cursor(): Promise<number>;
+  cursor(): Effect.Effect<number, E>;
 }
 
 export interface ExportOptions {
@@ -45,7 +47,7 @@ export interface ExportResult {
   tables: number;
   append: AppendResult | null;
   cursor: number;
-  reconciledFrom?: number;
+  reconciledFrom?: number | undefined;
 }
 
 /** Committed watermark for a shard from table metadata (set atomically by the catalog guard). */
@@ -53,27 +55,28 @@ export function shardWatermark(md: { properties?: Record<string, string> } | nul
   return Number(md?.properties?.[`slate.export.shard.${shard}`] ?? 0);
 }
 
-export async function exportOnce(port: CursorPort, store: ObjectStore, appender: IcebergAppender, o: ExportOptions): Promise<ExportResult | null> {
-  // 0. reconcile a lost cursor advance
-  let reconciledFrom: number | undefined;
-  const md = (await appender.catalogTable())?.metadata;
-  const w = shardWatermark(md, port.shard);
-  const cur = await port.cursor();
-  if (w > cur) {
-    await port.advance(cur + 1, w, `reconciled:${md?.["current-snapshot-id"] ?? ""}`);
-    reconciledFrom = cur;
-  }
-  // 1-2
-  const plan = await port.plan(o.maxSeqs ?? 50_000);
-  if (!plan) return reconciledFrom === undefined ? null : { shard: port.shard, from: reconciledFrom + 1, upTo: w, versions: 0, tables: 0, append: null, cursor: w, reconciledFrom };
-  const versions: Version[] = [];
-  for await (const v of readChanges(store, plan)) versions.push(v);
-  // 3
-  const append = await appender.append(o.toColumns(versions, plan), {
-    ...o.append,
-    snapshotProperties: { "slate.shard": String(plan.shard), "slate.seq_from": String(plan.from), "slate.seq_to": String(plan.upTo) },
+/** One export step for one shard (reconcile → plan → read → append → advance). `null` when there is nothing to do. */
+export const exportOnce = <E>(port: CursorPort<E>, store: ObjectStoreShape, appender: IcebergAppender, o: ExportOptions): Effect.Effect<ExportResult | null, E | LakeIoError | ReadError> =>
+  Effect.gen(function* () {
+    // 0. reconcile a lost cursor advance
+    let reconciledFrom: number | undefined;
+    const md = (yield* appender.catalogTable())?.metadata;
+    const w = shardWatermark(md, port.shard);
+    const cur = yield* port.cursor();
+    if (w > cur) {
+      yield* port.advance(cur + 1, w, `reconciled:${md?.["current-snapshot-id"] ?? ""}`);
+      reconciledFrom = cur;
+    }
+    // 1-2
+    const plan = yield* port.plan(o.maxSeqs ?? 50_000);
+    if (!plan) return reconciledFrom === undefined ? null : { shard: port.shard, from: reconciledFrom + 1, upTo: w, versions: 0, tables: 0, append: null, cursor: w, reconciledFrom };
+    const versions: Version[] = (yield* collectPull(readChanges(store, plan))).items;
+    // 3
+    const append = yield* appender.append(o.toColumns(versions, plan), {
+      ...o.append,
+      snapshotProperties: { "slate.shard": String(plan.shard), "slate.seq_from": String(plan.from), "slate.seq_to": String(plan.upTo) },
+    });
+    // 4
+    const cursor = o.skipAdvance ? plan.from - 1 : (yield* port.advance(plan.from, plan.upTo, append.snapshotId ?? "already-committed")).seq;
+    return { shard: plan.shard, from: plan.from, upTo: plan.upTo, versions: versions.length, tables: plan.tables.length, append, cursor, reconciledFrom };
   });
-  // 4
-  const cursor = o.skipAdvance ? plan.from - 1 : (await port.advance(plan.from, plan.upTo, append.snapshotId ?? "already-committed")).seq;
-  return { shard: plan.shard, from: plan.from, upTo: plan.upTo, versions: versions.length, tables: plan.tables.length, append, cursor, reconciledFrom };
-}

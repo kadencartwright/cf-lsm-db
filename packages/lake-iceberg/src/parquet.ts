@@ -9,6 +9,8 @@
  * strings); per-column min/max/null statistics; Iceberg field ids in the
  * schema; GZIP or uncompressed pages; multiple row groups per file.
  */
+import { Effect } from "effect";
+import { ParquetError } from "./errors.ts";
 
 // ---------------- Thrift compact protocol (write side) ----------------
 const CT = { BOOL_TRUE: 1, BOOL_FALSE: 2, I8: 3, I16: 4, I32: 5, I64: 6, BINARY: 8, LIST: 9, STRUCT: 12 } as const;
@@ -206,12 +208,10 @@ let gzipImpl: GzipFn | null = null;
 export function setGzip(f: GzipFn | null) {
   gzipImpl = f;
 }
-async function compress(codec: Codec, b: Uint8Array): Promise<Uint8Array> {
-  if (codec === "none") return b;
-  if (gzipImpl) return gzipImpl(b);
-  const cs = new CompressionStream("gzip");
-  const out = new Response(new Blob([b as Uint8Array<ArrayBuffer>]).stream().pipeThrough(cs)).arrayBuffer();
-  return new Uint8Array(await out);
+function compress(codec: Codec, b: Uint8Array): Effect.Effect<Uint8Array> {
+  if (codec === "none") return Effect.succeed(b);
+  if (gzipImpl) return Effect.sync(() => gzipImpl!(b));
+  return Effect.promise(async () => new Uint8Array(await new Response(new Blob([b as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer()));
 }
 
 // ---------------- writer ----------------
@@ -242,170 +242,172 @@ export interface WriteOptions {
 }
 
 /** Write rows (column-major arrays) to a Parquet file. */
-export async function writeParquet(cols: ColumnSpec[], data: CellValue[][], o: WriteOptions = {}): Promise<ParquetFileResult> {
-  const rows = data[0]?.length ?? 0;
-  const rg = o.rowGroupRows ?? 16_384;
-  const codec = o.codec ?? "gzip";
-  const maxDict = o.maxDictionary ?? 4096;
-  const file = new Buf();
-  file.bytes(te.encode("PAR1"));
-  const rowGroups: TV[] = [];
-  const splitOffsets: number[] = [];
-  const stats: ColumnStats[] = cols.map((c) => ({ fieldId: c.fieldId, bytes: 0, values: 0, nulls: 0, min: null, max: null }));
+export function writeParquet(cols: ColumnSpec[], data: CellValue[][], o: WriteOptions = {}): Effect.Effect<ParquetFileResult, ParquetError> {
+  return Effect.gen(function* () {
+    const rows = data[0]?.length ?? 0;
+    const rg = o.rowGroupRows ?? 16_384;
+    const codec = o.codec ?? "gzip";
+    const maxDict = o.maxDictionary ?? 4096;
+    const file = new Buf();
+    file.bytes(te.encode("PAR1"));
+    const rowGroups: TV[] = [];
+    const splitOffsets: number[] = [];
+    const stats: ColumnStats[] = cols.map((c) => ({ fieldId: c.fieldId, bytes: 0, values: 0, nulls: 0, min: null, max: null }));
 
-  for (let start = 0; start < rows || (rows === 0 && start === 0); start += rg) {
-    if (rows === 0) break;
-    const end = Math.min(rows, start + rg);
-    const n = end - start;
-    const rgOffset = file.n;
-    splitOffsets.push(rgOffset);
-    const chunks: TV[] = [];
-    let rgBytes = 0;
-    let rgCompressed = 0;
-    for (let c = 0; c < cols.length; c++) {
-      const spec = cols[c]!;
-      const all = data[c]!;
-      const vals: CellValue[] = [];
-      const defs = new Uint8Array(n);
-      let nulls = 0;
-      let min: CellValue = null;
-      let max: CellValue = null;
-      for (let r = start; r < end; r++) {
-        const v = all[r] ?? null;
-        if (v === null) {
-          if (spec.required) throw new Error(`column ${spec.name} is required but row ${r} is null`);
-          nulls++;
-          continue;
+    for (let start = 0; start < rows || (rows === 0 && start === 0); start += rg) {
+      if (rows === 0) break;
+      const end = Math.min(rows, start + rg);
+      const n = end - start;
+      const rgOffset = file.n;
+      splitOffsets.push(rgOffset);
+      const chunks: TV[] = [];
+      let rgBytes = 0;
+      let rgCompressed = 0;
+      for (let c = 0; c < cols.length; c++) {
+        const spec = cols[c]!;
+        const all = data[c]!;
+        const vals: CellValue[] = [];
+        const defs = new Uint8Array(n);
+        let nulls = 0;
+        let min: CellValue = null;
+        let max: CellValue = null;
+        for (let r = start; r < end; r++) {
+          const v = all[r] ?? null;
+          if (v === null) {
+            if (spec.required) return yield* new ParquetError({ message: `column ${spec.name} is required but row ${r} is null` });
+            nulls++;
+            continue;
+          }
+          defs[r - start] = 1;
+          vals.push(v);
+          if (min === null || cmp(spec.type, v, min) < 0) min = v;
+          if (max === null || cmp(spec.type, v, max) > 0) max = v;
         }
-        defs[r - start] = 1;
-        vals.push(v);
-        if (min === null || cmp(spec.type, v, min) < 0) min = v;
-        if (max === null || cmp(spec.type, v, max) > 0) max = v;
-      }
-      const s = stats[c]!;
-      s.values += n;
-      s.nulls += nulls;
-      if (min !== null && (s.min === null || cmp(spec.type, min, s.min) < 0)) s.min = min;
-      if (max !== null && (s.max === null || cmp(spec.type, max, s.max) > 0)) s.max = max;
+        const s = stats[c]!;
+        s.values += n;
+        s.nulls += nulls;
+        if (min !== null && (s.min === null || cmp(spec.type, min, s.min) < 0)) s.min = min;
+        if (max !== null && (s.max === null || cmp(spec.type, max, s.max) > 0)) s.max = max;
 
-      const chunkStart = file.n;
-      let dictOffset: number | undefined;
-      let uncompressedTotal = 0;
-      const encodings = new Set<number>([ENC.RLE]);
-      // dictionary for low-cardinality strings
-      let dict: Map<string, number> | null = null;
-      if (spec.type === "string") {
-        const m = new Map<string, number>();
-        for (const v of vals) {
-          if (!m.has(v as string)) m.set(v as string, m.size);
-          if (m.size > maxDict) break;
+        const chunkStart = file.n;
+        let dictOffset: number | undefined;
+        let uncompressedTotal = 0;
+        const encodings = new Set<number>([ENC.RLE]);
+        // dictionary for low-cardinality strings
+        let dict: Map<string, number> | null = null;
+        if (spec.type === "string") {
+          const m = new Map<string, number>();
+          for (const v of vals) {
+            if (!m.has(v as string)) m.set(v as string, m.size);
+            if (m.size > maxDict) break;
+          }
+          if (m.size <= maxDict && m.size > 0) dict = m;
         }
-        if (m.size <= maxDict && m.size > 0) dict = m;
-      }
-      if (dict) {
+        if (dict) {
+          const body = new Buf();
+          plainValues("string", [...dict.keys()], body);
+          const raw = body.out();
+          const comp = yield* compress(codec, raw);
+          dictOffset = file.n;
+          const ph = new Buf();
+          writeStruct(ph, [
+            [1, i32(2)], // DICTIONARY_PAGE
+            [2, i32(raw.length)],
+            [3, i32(comp.length)],
+            [7, struct([[1, i32(dict.size)], [2, i32(ENC.PLAIN)]])],
+          ]);
+          file.bytes(ph.out());
+          file.bytes(comp);
+          uncompressedTotal += ph.n + raw.length;
+          encodings.add(ENC.PLAIN);
+        }
+        // data page: [def levels (4-byte len + RLE)] + values
         const body = new Buf();
-        plainValues("string", [...dict.keys()], body);
+        if (!spec.required) {
+          const lv = new Buf();
+          rle(defs, 1, lv);
+          body.u32le(lv.n);
+          body.bytes(lv.out());
+        }
+        let valueEncoding: number = ENC.PLAIN;
+        if (dict) {
+          const idx = vals.map((v) => dict!.get(v as string)!);
+          const bw = Math.max(1, Math.ceil(Math.log2(dict.size)));
+          body.byte(bw);
+          rle(idx, bw, body);
+          valueEncoding = ENC.RLE_DICTIONARY;
+        } else plainValues(spec.type, vals, body);
+        encodings.add(valueEncoding);
         const raw = body.out();
-        const comp = await compress(codec, raw);
-        dictOffset = file.n;
+        const comp = yield* compress(codec, raw);
+        const dataOffset = file.n;
+        const statsStruct = struct([
+          [3, i64(nulls)],
+          ...(min !== null ? ([[5, bin(statBytes(spec.type, max))], [6, bin(statBytes(spec.type, min))]] as TField[]) : []),
+        ]);
         const ph = new Buf();
         writeStruct(ph, [
-          [1, i32(2)], // DICTIONARY_PAGE
+          [1, i32(0)], // DATA_PAGE
           [2, i32(raw.length)],
           [3, i32(comp.length)],
-          [7, struct([[1, i32(dict.size)], [2, i32(ENC.PLAIN)]])],
+          [5, struct([[1, i32(n)], [2, i32(valueEncoding)], [3, i32(ENC.RLE)], [4, i32(ENC.RLE)]])],
         ]);
         file.bytes(ph.out());
         file.bytes(comp);
         uncompressedTotal += ph.n + raw.length;
-        encodings.add(ENC.PLAIN);
+        const compressedTotal = file.n - chunkStart;
+        s.bytes += compressedTotal;
+        rgBytes += uncompressedTotal;
+        rgCompressed += compressedTotal;
+        const meta: TField[] = [
+          [1, i32(physical(spec.type))],
+          [2, list("i32", [...encodings].map(i32))],
+          [3, list("bin", [bin(spec.name)])],
+          [4, i32(codec === "gzip" ? 2 : 0)],
+          [5, i64(n)],
+          [6, i64(uncompressedTotal)],
+          [7, i64(compressedTotal)],
+          [9, i64(dataOffset)],
+          [11, dictOffset !== undefined ? i64(dictOffset) : undefined],
+          [12, statsStruct],
+        ];
+        chunks.push(struct([[2, i64(chunkStart)], [3, struct(meta)]]));
       }
-      // data page: [def levels (4-byte len + RLE)] + values
-      const body = new Buf();
-      if (!spec.required) {
-        const lv = new Buf();
-        rle(defs, 1, lv);
-        body.u32le(lv.n);
-        body.bytes(lv.out());
-      }
-      let valueEncoding: number = ENC.PLAIN;
-      if (dict) {
-        const idx = vals.map((v) => dict!.get(v as string)!);
-        const bw = Math.max(1, Math.ceil(Math.log2(dict.size)));
-        body.byte(bw);
-        rle(idx, bw, body);
-        valueEncoding = ENC.RLE_DICTIONARY;
-      } else plainValues(spec.type, vals, body);
-      encodings.add(valueEncoding);
-      const raw = body.out();
-      const comp = await compress(codec, raw);
-      const dataOffset = file.n;
-      const statsStruct = struct([
-        [3, i64(nulls)],
-        ...(min !== null ? ([[5, bin(statBytes(spec.type, max))], [6, bin(statBytes(spec.type, min))]] as TField[]) : []),
-      ]);
-      const ph = new Buf();
-      writeStruct(ph, [
-        [1, i32(0)], // DATA_PAGE
-        [2, i32(raw.length)],
-        [3, i32(comp.length)],
-        [5, struct([[1, i32(n)], [2, i32(valueEncoding)], [3, i32(ENC.RLE)], [4, i32(ENC.RLE)]])],
-      ]);
-      file.bytes(ph.out());
-      file.bytes(comp);
-      uncompressedTotal += ph.n + raw.length;
-      const compressedTotal = file.n - chunkStart;
-      s.bytes += compressedTotal;
-      rgBytes += uncompressedTotal;
-      rgCompressed += compressedTotal;
-      const meta: TField[] = [
-        [1, i32(physical(spec.type))],
-        [2, list("i32", [...encodings].map(i32))],
-        [3, list("bin", [bin(spec.name)])],
-        [4, i32(codec === "gzip" ? 2 : 0)],
-        [5, i64(n)],
-        [6, i64(uncompressedTotal)],
-        [7, i64(compressedTotal)],
-        [9, i64(dataOffset)],
-        [11, dictOffset !== undefined ? i64(dictOffset) : undefined],
-        [12, statsStruct],
-      ];
-      chunks.push(struct([[2, i64(chunkStart)], [3, struct(meta)]]));
+      rowGroups.push(struct([[1, list("struct", chunks)], [2, i64(rgBytes)], [3, i64(n)], [5, i64(rgOffset)], [6, i64(rgCompressed)], [7, { t: "i16", v: rowGroups.length }]]));
     }
-    rowGroups.push(struct([[1, list("struct", chunks)], [2, i64(rgBytes)], [3, i64(n)], [5, i64(rgOffset)], [6, i64(rgCompressed)], [7, { t: "i16", v: rowGroups.length }]]));
-  }
 
-  const schema: TV[] = [struct([[4, bin("schema")], [5, i32(cols.length)]])];
-  for (const c of cols) {
-    const logical: TV | undefined =
-      c.type === "string" ? struct([[1, struct([])]]) : c.type === "timestamptz" ? struct([[8, struct([[1, { t: "bool", v: true }], [2, struct([[2, struct([])]])]])]]) : undefined;
-    schema.push(
-      struct([
-        [1, i32(physical(c.type))],
-        [3, i32(c.required ? 0 : 1)],
-        [4, bin(c.name)],
-        [6, c.type === "string" ? i32(0) : c.type === "timestamptz" ? i32(10) : undefined], // UTF8 / TIMESTAMP_MICROS
-        [9, i32(c.fieldId)],
-        [10, logical],
-      ]),
-    );
-  }
-  const kv = Object.entries(o.keyValue ?? {}).map(([k, v]) => struct([[1, bin(k)], [2, bin(v)]]));
-  const fm = new Buf();
-  writeStruct(fm, [
-    [1, i32(2)],
-    [2, list("struct", schema)],
-    [3, i64(rows)],
-    [4, list("struct", rowGroups)],
-    [5, kv.length ? list("struct", kv) : undefined],
-    [6, bin("cloudflare-slate parquet writer")],
-    // TypeDefinedOrder for every column: min_value/max_value statistics are valid for all types.
-    [7, list("struct", cols.map(() => struct([[1, struct([])]])))],
-  ]);
-  file.bytes(fm.out());
-  file.u32le(fm.n);
-  file.bytes(te.encode("PAR1"));
-  return { bytes: file.out(), rows, rowGroups: rowGroups.length, splitOffsets, columns: stats };
+    const schema: TV[] = [struct([[4, bin("schema")], [5, i32(cols.length)]])];
+    for (const c of cols) {
+      const logical: TV | undefined =
+        c.type === "string" ? struct([[1, struct([])]]) : c.type === "timestamptz" ? struct([[8, struct([[1, { t: "bool", v: true }], [2, struct([[2, struct([])]])]])]]) : undefined;
+      schema.push(
+        struct([
+          [1, i32(physical(c.type))],
+          [3, i32(c.required ? 0 : 1)],
+          [4, bin(c.name)],
+          [6, c.type === "string" ? i32(0) : c.type === "timestamptz" ? i32(10) : undefined], // UTF8 / TIMESTAMP_MICROS
+          [9, i32(c.fieldId)],
+          [10, logical],
+        ]),
+      );
+    }
+    const kv = Object.entries(o.keyValue ?? {}).map(([k, v]) => struct([[1, bin(k)], [2, bin(v)]]));
+    const fm = new Buf();
+    writeStruct(fm, [
+      [1, i32(2)],
+      [2, list("struct", schema)],
+      [3, i64(rows)],
+      [4, list("struct", rowGroups)],
+      [5, kv.length ? list("struct", kv) : undefined],
+      [6, bin("cloudflare-slate parquet writer")],
+      // TypeDefinedOrder for every column: min_value/max_value statistics are valid for all types.
+      [7, list("struct", cols.map(() => struct([[1, struct([])]])))],
+    ]);
+    file.bytes(fm.out());
+    file.u32le(fm.n);
+    file.bytes(te.encode("PAR1"));
+    return { bytes: file.out(), rows, rowGroups: rowGroups.length, splitOffsets, columns: stats };
+  });
 }
 
 /** Iceberg-facing column statistics computed in one pass (used with writers that do not report them). */
@@ -425,4 +427,4 @@ export function columnStats(cols: ColumnSpec[], data: CellValue[][]): ColumnStat
 }
 
 /** A Parquet file writer: the TypeScript one below by default, or the Rust→wasm one (parquet-wasm.ts). */
-export type ParquetWriterFn = (cols: ColumnSpec[], data: CellValue[][], o: WriteOptions) => Promise<ParquetFileResult>;
+export type ParquetWriterFn = (cols: ColumnSpec[], data: CellValue[][], o: WriteOptions) => Effect.Effect<ParquetFileResult, ParquetError>;

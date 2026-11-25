@@ -27,6 +27,7 @@
     "compute:test": "cd compute && PATH=$HOME/.cargo/bin:$PATH cargo test --release"
   },
   "dependencies": {
+    "@effect/platform-node": "4.1.4",
     "@slate/lsm-r2-db": "workspace:*",
     "effect": "4.1.4"
   },

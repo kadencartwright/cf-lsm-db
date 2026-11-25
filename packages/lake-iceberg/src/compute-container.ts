@@ -14,7 +14,11 @@
  * Host Workers re-export both classes and bind the DO with a container image.
  */
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { type LakeCompute, type QueryResponse, type QuerySource, type RewriteRequest, type RewriteResponse, LakeComputeClient } from "./compute.ts";
+import { wireFor } from "@slate/lsm-r2-db/cloudflare";
+import { Effect, Schedule } from "effect";
+import { FetchHttpClient, HttpClient } from "effect/http";
+import { type LakeCompute, LakeComputeClient, type QuerySource, type RewriteRequest } from "./compute.ts";
+import { ComputeError } from "./errors.ts";
 
 export interface LakeComputeEnv {
   /** JSON {"<bucket>": "<R2 binding>"}: the only buckets the container can reach. */
@@ -29,18 +33,22 @@ const PORT = 50051;
 
 export type { LakeCompute };
 
+/** DO RPC replies for lake-compute: success values, or an encoded ComputeError. `computeWire.from(() => stub.x())` decodes one. */
+export const computeWire = wireFor<ComputeError>(ComputeError as never, (u): u is ComputeError => u instanceof ComputeError, (message) => new ComputeError({ grpcStatus: -1, message }));
+
 /**
  * Pick the transport: `url` (any reachable service, e.g. a local Docker container in
  * development) or the container-backed Durable Object binding (production shape).
  */
-export function lakeCompute(o: { url?: string; token?: string; binding?: DurableObjectNamespace<LakeComputeContainer>; instance?: string }): LakeCompute {
-  if (o.url) return new LakeComputeClient(o.url, { token: o.token });
-  if (!o.binding) throw new Error("lake-compute is not configured (set a URL or bind LakeComputeContainer)");
-  const stub = () => o.binding!.getByName(o.instance ?? "lake-compute-0");
-  return {
-    rewrite: async (req) => (await stub().rewrite(req)) as unknown as RewriteResponse,
-    query: async (sql, sources, setup) => (await stub().query(sql, sources, setup)) as unknown as QueryResponse,
-  };
+export function lakeCompute(o: { url?: string | undefined; token?: string | undefined; binding?: DurableObjectNamespace<LakeComputeContainer> | undefined; instance?: string }): Effect.Effect<LakeCompute, ComputeError, HttpClient.HttpClient> {
+  if (o.url) return LakeComputeClient.make(o.url, { token: o.token });
+  const binding = o.binding;
+  if (!binding) return Effect.fail(new ComputeError({ grpcStatus: -1, message: "lake-compute is not configured (set a URL or bind LakeComputeContainer)" }));
+  const stub = () => binding.getByName(o.instance ?? "lake-compute-0");
+  return Effect.succeed({
+    rewrite: (req) => computeWire.from(() => stub().rewrite(req) as never),
+    query: (sql, sources, setup) => computeWire.from(() => stub().query(sql, sources, setup) as never),
+  });
 }
 const GATEWAY_HOST = "r2.internal";
 
@@ -48,50 +56,56 @@ export class LakeComputeContainer extends DurableObject<LakeComputeEnv> {
   private startedAt = 0;
 
   /** Start (or reuse) the container and wait until the gRPC service answers. */
-  private async client(): Promise<LakeComputeClient> {
-    const c = this.ctx.container;
-    if (!c) throw new Error("LakeComputeContainer is not bound to a container image");
-    const token = this.env.COMPUTE_TOKEN ?? "";
-    if (!c.running) {
-      c.start({
-        enableInternet: false,
-        env: {
-          S3_ENDPOINT: `http://${GATEWAY_HOST}`,
-          S3_ACCESS_KEY_ID: "gateway",
-          S3_SECRET_ACCESS_KEY: "gateway",
-          COMPUTE_TOKEN: token,
-          ...(this.env.COMPUTE_MEMORY_LIMIT_MB ? { MEMORY_LIMIT_MB: this.env.COMPUTE_MEMORY_LIMIT_MB } : {}),
-        },
-      });
-      const exportsAny = (this.ctx as unknown as { exports: Record<string, Fetcher> }).exports;
-      await c.interceptOutboundHttp(GATEWAY_HOST, exportsAny.R2S3Gateway!);
-      this.startedAt = Date.now();
-    }
-    const port = c.getTcpPort(PORT);
-    const client = new LakeComputeClient("http://compute", { token, fetch: (url, init) => port.fetch(url, init) });
-    for (let i = 0; ; i++) {
-      try {
-        await client.health();
-        return client;
-      } catch (e) {
-        if (i >= 150) throw new Error(`lake-compute container did not become ready: ${String(e)}`);
-        await new Promise((r) => setTimeout(r, 200));
+  private client(): Effect.Effect<LakeComputeClient, ComputeError> {
+    return Effect.gen({ self: this }, function* () {
+      const c = this.ctx.container;
+      if (!c) return yield* new ComputeError({ grpcStatus: -1, message: "LakeComputeContainer is not bound to a container image" });
+      const token = this.env.COMPUTE_TOKEN ?? "";
+      if (!c.running) {
+        c.start({
+          enableInternet: false,
+          env: {
+            S3_ENDPOINT: `http://${GATEWAY_HOST}`,
+            S3_ACCESS_KEY_ID: "gateway",
+            S3_SECRET_ACCESS_KEY: "gateway",
+            COMPUTE_TOKEN: token,
+            ...(this.env.COMPUTE_MEMORY_LIMIT_MB ? { MEMORY_LIMIT_MB: this.env.COMPUTE_MEMORY_LIMIT_MB } : {}),
+          },
+        });
+        const exportsAny = (this.ctx as unknown as { exports: Record<string, Fetcher> }).exports;
+        yield* Effect.tryPromise({ try: () => c.interceptOutboundHttp(GATEWAY_HOST, exportsAny.R2S3Gateway!), catch: (e) => new ComputeError({ grpcStatus: -1, message: `intercept outbound: ${String(e)}` }) });
+        this.startedAt = Date.now();
       }
-    }
+      const port = c.getTcpPort(PORT);
+      // The container's port is the client's transport: fetch → getTcpPort(...).fetch.
+      const client = yield* LakeComputeClient.make("http://compute", { token }).pipe(
+        Effect.provide(FetchHttpClient.layer),
+        Effect.provideService(FetchHttpClient.Fetch, ((url: string, init?: RequestInit) => port.fetch(url, init)) as typeof fetch),
+      );
+      yield* client.health().pipe(
+        Effect.retry({ times: 150, schedule: Schedule.spaced(200) }),
+        Effect.mapError((e) => new ComputeError({ grpcStatus: e.grpcStatus, message: `lake-compute container did not become ready: ${e.message}` })),
+      );
+      return client;
+    });
   }
 
-  async health() {
-    const t0 = Date.now();
-    const h = await (await this.client()).health();
-    return { ...h, readyMs: Date.now() - t0, startedAt: this.startedAt };
+  health() {
+    return computeWire.run(
+      Effect.gen({ self: this }, function* () {
+        const t0 = Date.now();
+        const h = yield* (yield* this.client()).health();
+        return { ...h, readyMs: Date.now() - t0, startedAt: this.startedAt };
+      }),
+    );
   }
 
-  async rewrite(req: RewriteRequest) {
-    return (await this.client()).rewrite(req);
+  rewrite(req: RewriteRequest) {
+    return computeWire.run(Effect.flatMap(this.client(), (c) => c.rewrite(req)));
   }
 
-  async query(sql: string, sources: QuerySource[], setup: string[] = []) {
-    return (await this.client()).query(sql, sources, setup);
+  query(sql: string, sources: QuerySource[], setup: string[] = []) {
+    return computeWire.run(Effect.flatMap(this.client(), (c) => c.query(sql, sources, setup)));
   }
 }
 
@@ -100,9 +114,12 @@ const etag = (e: string) => `"${e.replace(/"/g, "")}"`;
 
 export class R2S3Gateway extends WorkerEntrypoint<LakeComputeEnv> {
   override fetch(req: Request): Promise<Response> {
-    return handleS3Gateway(req, this.env);
+    return Effect.runPromise(handleS3Gateway(req, this.env));
   }
 }
+
+/** An R2 call; a failure becomes an S3 InternalError response (never a throw). */
+const r2 = <A>(f: () => Promise<A>) => Effect.tryPromise({ try: f, catch: (e) => s3Error(500, "InternalError", String((e as { message?: string })?.message ?? e)) });
 
 /**
  * The S3 subset lake-compute uses (HEAD, ranged GET, PUT, DELETE, ListObjectsV2),
@@ -111,7 +128,8 @@ export class R2S3Gateway extends WorkerEntrypoint<LakeComputeEnv> {
  * Worker route for local development (`o.pathPrefix`), `o.accessKey` must equal the
  * SigV4 access key id the caller signs with.
  */
-export async function handleS3Gateway(req: Request, env: LakeComputeEnv, o: { pathPrefix?: string; accessKey?: string } = {}): Promise<Response> {
+export function handleS3Gateway(req: Request, env: LakeComputeEnv, o: { pathPrefix?: string; accessKey?: string } = {}): Effect.Effect<Response> {
+  return Effect.gen(function* () {
   if (o.accessKey !== undefined) {
     const m = (req.headers.get("authorization") ?? "").match(/Credential=([^/,\s]+)\//);
     if (!m || m[1] !== o.accessKey) return s3Error(403, "AccessDenied", "bad access key");
@@ -126,16 +144,16 @@ export async function handleS3Gateway(req: Request, env: LakeComputeEnv, o: { pa
   if (!bucket) return s3Error(403, "AccessDenied", `bucket ${bucketName} is not exposed to this container`);
   const key = parts.map(decodeURIComponent).join("/");
 
-  if (!key && req.method === "GET") return listObjects(bucket, bucketName, url.searchParams);
+  if (!key && req.method === "GET") return yield* listObjects(bucket, bucketName, url.searchParams);
   if (!key) return s3Error(400, "InvalidRequest", "missing key");
   if (req.method === "HEAD") {
-    const o = await bucket.head(key);
+    const o = yield* r2(() => bucket.head(key));
     if (!o) return new Response(null, { status: 404 });
     return new Response(null, { status: 200, headers: meta(o) });
   }
   if (req.method === "GET") {
     const range = parseRange(req.headers.get("range"));
-    const o = await bucket.get(key, range ? { range } : undefined);
+    const o = yield* r2(() => bucket.get(key, range ? { range } : undefined));
     if (!o) return s3Error(404, "NoSuchKey", key);
     const h = meta(o);
     if (!range) return new Response(o.body, { status: 200, headers: h });
@@ -147,22 +165,23 @@ export async function handleS3Gateway(req: Request, env: LakeComputeEnv, o: { pa
     return new Response(o.body, { status: 206, headers: h });
   }
   if (req.method === "PUT") {
-    const body = new Uint8Array(await req.arrayBuffer());
-    const o = await bucket.put(key, body);
+    const body = new Uint8Array(yield* r2(() => req.arrayBuffer()));
+    const o = yield* r2(() => bucket.put(key, body));
     if (!o) return s3Error(412, "PreconditionFailed", key);
     return new Response(null, { status: 200, headers: { etag: etag(o.etag) } });
   }
   if (req.method === "DELETE") {
-    await bucket.delete(key);
+    yield* r2(() => bucket.delete(key));
     return new Response(null, { status: 204 });
   }
   return s3Error(501, "NotImplemented", `${req.method} is not supported by the gateway`);
+  }).pipe(Effect.catch(Effect.succeed));
 }
 
-async function listObjects(bucket: R2Bucket, name: string, q: URLSearchParams) {
+const listObjects = (bucket: R2Bucket, name: string, q: URLSearchParams) => Effect.gen(function* () {
   const prefix = q.get("prefix") ?? "";
   const delimiter = q.get("delimiter") ?? undefined;
-  const res = await bucket.list({ prefix, delimiter, cursor: q.get("continuation-token") ?? undefined, limit: Math.min(1000, Number(q.get("max-keys") ?? 1000)) });
+  const res = yield* r2(() => bucket.list({ prefix, delimiter, cursor: q.get("continuation-token") ?? undefined, limit: Math.min(1000, Number(q.get("max-keys") ?? 1000)) }));
   const body =
     `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${xml(name)}</Name><Prefix>${xml(prefix)}</Prefix><KeyCount>${res.objects.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>${res.truncated}</IsTruncated>` +
     (res.truncated ? `<NextContinuationToken>${xml(res.cursor)}</NextContinuationToken>` : "") +
@@ -170,7 +189,7 @@ async function listObjects(bucket: R2Bucket, name: string, q: URLSearchParams) {
     res.delimitedPrefixes.map((p) => `<CommonPrefixes><Prefix>${xml(p)}</Prefix></CommonPrefixes>`).join("") +
     `</ListBucketResult>`;
   return new Response(body, { status: 200, headers: { "content-type": "application/xml" } });
-}
+});
 
 function meta(o: R2Object): Headers {
   return new Headers({ "content-length": String(o.size), etag: etag(o.etag), "last-modified": o.uploaded.toUTCString(), "accept-ranges": "bytes", "content-type": "application/octet-stream" });

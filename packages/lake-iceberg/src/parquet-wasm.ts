@@ -3,6 +3,8 @@
  * crate). Same inputs as writeParquet; statistics are computed on the JS side
  * (one pass) so Iceberg bounds stay identical.
  */
+import { Effect } from "effect";
+import { ParquetError } from "./errors.ts";
 import { type CellValue, type ColumnSpec, columnStats, type ParquetWriterFn } from "./parquet.ts";
 
 interface Exports {
@@ -17,9 +19,14 @@ const CODEC: Record<WasmCodec, number> = { none: 0, gzip1: 1, gzip6: 2, snappy: 
 
 export class WasmParquet {
   private constructor(private readonly x: Exports) {}
-  static async load(module: WebAssembly.Module | BufferSource) {
-    const inst = module instanceof WebAssembly.Module ? await WebAssembly.instantiate(module, {}) : ((await WebAssembly.instantiate(module, {})) as unknown as { instance: WebAssembly.Instance }).instance;
-    return new WasmParquet(inst.exports as unknown as Exports);
+  static load(module: WebAssembly.Module | BufferSource): Effect.Effect<WasmParquet, ParquetError> {
+    return Effect.tryPromise({
+      try: async () => {
+        const inst = module instanceof WebAssembly.Module ? await WebAssembly.instantiate(module, {}) : ((await WebAssembly.instantiate(module, {})) as unknown as { instance: WebAssembly.Instance }).instance;
+        return new WasmParquet(inst.exports as unknown as Exports);
+      },
+      catch: (e) => new ParquetError({ message: `wasm instantiate: ${String(e)}` }),
+    });
   }
   /** Copy bytes into wasm memory. Never asks Rust for a zero-size allocation (UB → trap). */
   private put(b: Uint8Array) {
@@ -30,16 +37,20 @@ export class WasmParquet {
   }
   /** A trapped instance must not be reused. */
   poisoned: Error | null = null;
-  write(cols: ColumnSpec[], data: CellValue[][], o: { rowGroupRows?: number; codec?: WasmCodec } = {}) {
-    if (this.poisoned) throw new Error(`wasm parquet instance is poisoned by an earlier trap: ${this.poisoned.message}`);
-    try {
-      return this.writeInner(cols, data, o);
-    } catch (x) {
-      if (x instanceof WebAssembly.RuntimeError) this.poisoned = x;
-      throw x;
-    }
+  /** Encode one file. A wasm trap poisons the instance; later calls fail without touching it. */
+  write(cols: ColumnSpec[], data: CellValue[][], o: { rowGroupRows?: number | undefined; codec?: WasmCodec } = {}): Effect.Effect<Uint8Array, ParquetError> {
+    return Effect.suspend(() => {
+      if (this.poisoned) return Effect.fail(new ParquetError({ message: `wasm parquet instance is poisoned by an earlier trap: ${this.poisoned.message}` }));
+      return Effect.try({
+        try: () => this.writeInner(cols, data, o),
+        catch: (x) => {
+          if (x instanceof WebAssembly.RuntimeError) this.poisoned = x;
+          return new ParquetError({ message: String((x as { message?: string })?.message ?? x) });
+        },
+      });
+    });
   }
-  private writeInner(cols: ColumnSpec[], data: CellValue[][], o: { rowGroupRows?: number; codec?: WasmCodec }) {
+  private writeInner(cols: ColumnSpec[], data: CellValue[][], o: { rowGroupRows?: number | undefined; codec?: WasmCodec }) {
     const rows = data[0]?.length ?? 0;
     const allocs: { p: number; cap: number }[] = [];
     const plan: number[] = [];
@@ -116,8 +127,8 @@ export class WasmParquet {
 
 /** Adapter for IcebergAppender: Rust→wasm encoding + JS statistics (column sizes/split offsets omitted; both optional in Iceberg). */
 export function wasmWriter(wp: WasmParquet, codec: WasmCodec = "zstd1"): ParquetWriterFn {
-  return async (cols, data, o) => {
-    const bytes = wp.write(cols, data, { rowGroupRows: o.rowGroupRows, codec });
-    return { bytes, rows: data[0]?.length ?? 0, rowGroups: Math.ceil((data[0]?.length ?? 0) / (o.rowGroupRows ?? 16_384)), splitOffsets: [], columns: columnStats(cols, data) };
-  };
+  return (cols, data, o) =>
+    wp.write(cols, data, { rowGroupRows: o.rowGroupRows, codec }).pipe(
+      Effect.map((bytes) => ({ bytes, rows: data[0]?.length ?? 0, rowGroups: Math.ceil((data[0]?.length ?? 0) / (o.rowGroupRows ?? 16_384)), splitOffsets: [], columns: columnStats(cols, data) })),
+    );
 }

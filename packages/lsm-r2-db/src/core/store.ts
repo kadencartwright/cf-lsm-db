@@ -100,7 +100,15 @@ export function memStore(now?: () => number): MemStore {
         return o ? { key, size: o.data.length, uploaded: o.uploaded } : null;
       }),
     put,
-    putIfAbsent: (key, data) => (objects.has(key) ? Effect.succeed(false) : put(key, data).pipe(Effect.as(true))),
+    // Check-and-set when the effect runs (not when it is built): atomic like R2's If-None-Match.
+    putIfAbsent: (key, data) =>
+      time.pipe(
+        Effect.map((t) => {
+          if (objects.has(key)) return false;
+          objects.set(key, { data: data.slice(), uploaded: t });
+          return true;
+        }),
+      ),
     list: (prefix, opts = {}) =>
       Effect.sync(() => {
         const after = opts.cursor ?? opts.startAfter ?? "";
@@ -207,6 +215,8 @@ export interface FaultRule {
   action: "error" | "crash" | "delay" | "pause";
   /** How many times the rule fires (default 1). */
   times?: number;
+  /** Matching operations to let through before the rule starts firing (default 0). */
+  skip?: number;
   delayMs?: number;
   /** For `pause`: the operation waits until this completes. */
   gate?: Deferred.Deferred<void>;
@@ -227,6 +237,10 @@ export function faultStore(inner: ObjectStoreShape): FaultStore {
         const ops = r.op === undefined ? undefined : Array.isArray(r.op) ? r.op : [r.op];
         if (ops && !ops.includes(op)) continue;
         if (r.keyIncludes !== undefined && !key.includes(r.keyIncludes)) continue;
+        if ((r.skip ?? 0) > 0) {
+          r.skip!--;
+          continue;
+        }
         r.times = (r.times ?? 1) - 1;
         const ctx = { op, key, phase };
         s.fired.push(ctx);

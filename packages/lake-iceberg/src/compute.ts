@@ -3,14 +3,19 @@
  * data-heavy Iceberg work that cannot run in a Worker — sorting/rewriting
  * Parquet and SQL over Parquet + in-memory rows.
  *
- * Transport: gRPC-web (binary, HTTP/1.1) over any fetch function, so the same
- * client runs in Node (global fetch) and in a Durable Object
- * (`ctx.container.getTcpPort(50051).fetch`). Native gRPC (HTTP/2) clients — and
+ * Transport: gRPC-web (binary, HTTP/1.1) over the `HttpClient` in context, so
+ * the same client runs in Node and in a Durable Object (provide
+ * `FetchHttpClient.layer` with `FetchHttpClient.Fetch` set to
+ * `ctx.container.getTcpPort(50051).fetch`). Native gRPC (HTTP/2) clients — and
  * Workers forwarding inbound TCP to the container — use the same service; see
  * proto/lake_compute.proto. Protobuf is hand-encoded (no dependency).
  */
 
-export type FetchFn = (url: string, init: { method: string; headers: Record<string, string>; body: Uint8Array }) => Promise<Response>;
+import { Effect } from "effect";
+import { HttpBody, HttpClient, HttpClientRequest } from "effect/http";
+import { ComputeError } from "./errors.ts";
+
+export { ComputeError };
 
 export interface ColumnMetrics { fieldId: number; size: number; values: number; nulls: number; lower: Uint8Array | null; upper: Uint8Array | null }
 export interface ComputeDataFile { path: string; bytes: number; records: number; columns: ColumnMetrics[]; splitOffsets: number[] }
@@ -42,109 +47,120 @@ export interface QueryResponse { columns: string[]; rows: Record<string, unknown
 
 /** What callers need from lake-compute (a LakeComputeClient, or a LakeComputeContainer stub). */
 export interface LakeCompute {
-  rewrite(req: RewriteRequest): Promise<RewriteResponse>;
-  query(sql: string, sources: QuerySource[], setup?: string[]): Promise<QueryResponse>;
-}
-
-export class ComputeError extends Error {
-  constructor(readonly grpcStatus: number, message: string) {
-    super(`lake-compute grpc-status ${grpcStatus}: ${message}`);
-  }
+  rewrite(req: RewriteRequest): Effect.Effect<RewriteResponse, ComputeError>;
+  query(sql: string, sources: QuerySource[], setup?: string[]): Effect.Effect<QueryResponse, ComputeError>;
 }
 
 const SERVICE = "slate.lake.compute.v1.LakeCompute";
 
-export class LakeComputeClient {
-  constructor(
+export class LakeComputeClient implements LakeCompute {
+  private constructor(
     private readonly baseUrl: string,
-    private readonly o: { fetch?: FetchFn; token?: string } = {},
+    private readonly token: string | undefined,
+    private readonly http: HttpClient.HttpClient,
   ) {}
 
-  async health(): Promise<{ version: string; engine: string }> {
-    const [m] = await this.call("Health", new Uint8Array());
-    const f = decode(m ?? new Uint8Array());
-    return { version: str(f, 1), engine: str(f, 2) };
+  static make(baseUrl: string, o: { token?: string | undefined } = {}): Effect.Effect<LakeComputeClient, never, HttpClient.HttpClient> {
+    return Effect.gen(function* () {
+      return new LakeComputeClient(baseUrl, o.token, yield* HttpClient.HttpClient);
+    });
   }
 
-  async rewrite(r: RewriteRequest): Promise<RewriteResponse> {
-    const w = new Writer();
-    for (const p of r.inputPaths) w.string(1, p);
-    w.string(2, r.outputDir).string(3, JSON.stringify(r.schema));
-    for (const s of r.sortBy ?? []) w.string(4, s);
-    w.uint(5, r.rowGroupRows ?? 0).uint(6, r.maxRowsPerFile ?? 0).uint(7, r.zstdLevel ?? 0);
-    if (r.inputSizes?.length) w.packed(8, r.inputSizes);
-    const [m] = await this.call("Rewrite", w.finish());
-    const f = decode(m!);
-    return {
-      files: msgs(f, 1).map((d) => ({
-        path: str(d, 1), bytes: num(d, 2), records: num(d, 3),
-        columns: msgs(d, 4).map((c) => ({ fieldId: num(c, 1), size: num(c, 2), values: num(c, 3), nulls: num(c, 4), lower: (d0(c, 5) as Uint8Array | undefined) ?? null, upper: (d0(c, 6) as Uint8Array | undefined) ?? null })),
-        splitOffsets: packedOrRepeated(d, 5),
-      })),
-      rowsIn: num(f, 2), rowsOut: num(f, 3), io: io(msgs(f, 4)[0]), ms: dbl(f, 5),
-    };
+  health(): Effect.Effect<{ version: string; engine: string }, ComputeError> {
+    return Effect.gen({ self: this }, function* () {
+      const [m] = yield* this.call("Health", new Uint8Array());
+      const f = decode(m ?? new Uint8Array());
+      return { version: str(f, 1), engine: str(f, 2) };
+    });
+  }
+
+  rewrite(r: RewriteRequest): Effect.Effect<RewriteResponse, ComputeError> {
+    return Effect.gen({ self: this }, function* () {
+      const w = new Writer();
+      for (const p of r.inputPaths) w.string(1, p);
+      w.string(2, r.outputDir).string(3, JSON.stringify(r.schema));
+      for (const s of r.sortBy ?? []) w.string(4, s);
+      w.uint(5, r.rowGroupRows ?? 0).uint(6, r.maxRowsPerFile ?? 0).uint(7, r.zstdLevel ?? 0);
+      if (r.inputSizes?.length) w.packed(8, r.inputSizes);
+      const [m] = yield* this.call("Rewrite", w.finish());
+      const f = decode(m!);
+      return {
+        files: msgs(f, 1).map((d) => ({
+          path: str(d, 1), bytes: num(d, 2), records: num(d, 3),
+          columns: msgs(d, 4).map((c) => ({ fieldId: num(c, 1), size: num(c, 2), values: num(c, 3), nulls: num(c, 4), lower: (d0(c, 5) as Uint8Array | undefined) ?? null, upper: (d0(c, 6) as Uint8Array | undefined) ?? null })),
+          splitOffsets: packedOrRepeated(d, 5),
+        })),
+        rowsIn: num(f, 2), rowsOut: num(f, 3), io: io(msgs(f, 4)[0]), ms: dbl(f, 5),
+      };
+    });
   }
 
   /** `setup` statements run first in the same session (e.g. CREATE TEMP TABLE … AS SELECT to scan once). */
-  async query(sql: string, sources: QuerySource[], setup: string[] = []): Promise<QueryResponse> {
-    const w = new Writer().string(1, sql);
-    for (const st of setup) w.string(3, st);
-    for (const s of sources) {
-      const sw = new Writer().string(1, s.name).string(2, JSON.stringify(s.schema));
-      for (const p of s.parquetPaths ?? []) sw.string(3, p);
-      if (s.parquetSizes?.length) sw.packed(5, s.parquetSizes);
-      if (s.rows?.length) sw.bytes(4, new TextEncoder().encode(s.rows.map((r) => JSON.stringify(r)).join("\n")));
-      w.message(2, sw.finish());
-    }
-    const chunks = await this.call("Query", w.finish());
-    const out: QueryResponse = { columns: [], rows: [], stats: { rows: 0, io: io(undefined), ms: 0, rowGroupsPruned: 0, rowGroupsMatched: 0 } };
-    const td = new TextDecoder();
-    for (const c of chunks) {
-      const f = decode(c);
-      const cols = (f.get(1) ?? []).map((b) => td.decode(b as Uint8Array));
-      if (cols.length) out.columns = cols;
-      const nd = d0(f, 2) as Uint8Array | undefined;
-      if (nd?.length) for (const line of td.decode(nd).split("\n")) if (line) out.rows.push(JSON.parse(line));
-      const st = msgs(f, 3)[0];
-      if (st) out.stats = { rows: num(st, 1), io: io(msgs(st, 2)[0]), ms: dbl(st, 3), rowGroupsPruned: num(st, 4), rowGroupsMatched: num(st, 5) };
-    }
-    return out;
+  query(sql: string, sources: QuerySource[], setup: string[] = []): Effect.Effect<QueryResponse, ComputeError> {
+    return Effect.gen({ self: this }, function* () {
+      const w = new Writer().string(1, sql);
+      for (const st of setup) w.string(3, st);
+      for (const s of sources) {
+        const sw = new Writer().string(1, s.name).string(2, JSON.stringify(s.schema));
+        for (const p of s.parquetPaths ?? []) sw.string(3, p);
+        if (s.parquetSizes?.length) sw.packed(5, s.parquetSizes);
+        if (s.rows?.length) sw.bytes(4, new TextEncoder().encode(s.rows.map((r) => JSON.stringify(r)).join("\n")));
+        w.message(2, sw.finish());
+      }
+      const chunks = yield* this.call("Query", w.finish());
+      const out: QueryResponse = { columns: [], rows: [], stats: { rows: 0, io: io(undefined), ms: 0, rowGroupsPruned: 0, rowGroupsMatched: 0 } };
+      const td = new TextDecoder();
+      for (const c of chunks) {
+        const f = decode(c);
+        const cols = (f.get(1) ?? []).map((b) => td.decode(b as Uint8Array));
+        if (cols.length) out.columns = cols;
+        const nd = d0(f, 2) as Uint8Array | undefined;
+        if (nd?.length) for (const line of td.decode(nd).split("\n")) if (line) out.rows.push(JSON.parse(line));
+        const st = msgs(f, 3)[0];
+        if (st) out.stats = { rows: num(st, 1), io: io(msgs(st, 2)[0]), ms: dbl(st, 3), rowGroupsPruned: num(st, 4), rowGroupsMatched: num(st, 5) };
+      }
+      return out;
+    });
   }
 
   /** One gRPC-web call; returns the response messages (unary: one; server-streaming: many). */
-  private async call(method: string, msg: Uint8Array): Promise<Uint8Array[]> {
-    const body = new Uint8Array(5 + msg.length);
-    new DataView(body.buffer).setUint32(1, msg.length);
-    body.set(msg, 5);
-    const headers: Record<string, string> = { "content-type": "application/grpc-web+proto", "x-grpc-web": "1", accept: "application/grpc-web+proto" };
-    if (this.o.token) headers.authorization = `Bearer ${this.o.token}`;
-    const res = await (this.o.fetch ?? (fetch as unknown as FetchFn))(`${this.baseUrl.replace(/\/$/, "")}/${SERVICE}/${method}`, { method: "POST", headers, body });
-    const hs = res.headers.get("grpc-status");
-    if (hs !== null && hs !== "0") throw new ComputeError(Number(hs), decodeURIComponent(res.headers.get("grpc-message") ?? ""));
-    if (!res.ok) throw new ComputeError(-1, `HTTP ${res.status}`);
-    const buf = new Uint8Array(await res.arrayBuffer());
-    const out: Uint8Array[] = [];
-    let status = hs === null ? null : 0;
-    let message = "";
-    for (let o = 0; o + 5 <= buf.length; ) {
-      const flag = buf[o]!;
-      const len = new DataView(buf.buffer, buf.byteOffset + o + 1, 4).getUint32(0);
-      const payload = buf.subarray(o + 5, o + 5 + len);
-      o += 5 + len;
-      if (flag & 0x80) {
-        for (const line of new TextDecoder().decode(payload).split("\r\n")) {
-          const i = line.indexOf(":");
-          if (i < 0) continue;
-          const k = line.slice(0, i).trim().toLowerCase();
-          const v = line.slice(i + 1).trim();
-          if (k === "grpc-status") status = Number(v);
-          if (k === "grpc-message") message = decodeURIComponent(v);
-        }
-      } else out.push(payload);
-    }
-    if (status === null) throw new ComputeError(-1, "response without grpc-status trailer");
-    if (status !== 0) throw new ComputeError(status, message);
-    return out;
+  private call(method: string, msg: Uint8Array): Effect.Effect<Uint8Array[], ComputeError> {
+    return Effect.gen({ self: this }, function* () {
+      const body = new Uint8Array(5 + msg.length);
+      new DataView(body.buffer).setUint32(1, msg.length);
+      body.set(msg, 5);
+      const headers: Record<string, string> = { "x-grpc-web": "1", accept: "application/grpc-web+proto" };
+      if (this.token) headers.authorization = `Bearer ${this.token}`;
+      const req = HttpClientRequest.post(`${this.baseUrl.replace(/\/$/, "")}/${SERVICE}/${method}`, { headers, body: HttpBody.uint8Array(body, "application/grpc-web+proto") });
+      const transport = (e: { message: string }) => new ComputeError({ grpcStatus: -1, message: e.message });
+      const res = yield* this.http.execute(req).pipe(Effect.mapError(transport));
+      const hs = res.headers["grpc-status"] ?? null;
+      if (hs !== null && hs !== "0") return yield* new ComputeError({ grpcStatus: Number(hs), message: decodeURIComponent(res.headers["grpc-message"] ?? "") });
+      if (res.status < 200 || res.status >= 300) return yield* new ComputeError({ grpcStatus: -1, message: `HTTP ${res.status}` });
+      const buf = new Uint8Array(yield* res.arrayBuffer.pipe(Effect.mapError(transport)));
+      const out: Uint8Array[] = [];
+      let status = hs === null ? null : 0;
+      let message = "";
+      for (let o = 0; o + 5 <= buf.length; ) {
+        const flag = buf[o]!;
+        const len = new DataView(buf.buffer, buf.byteOffset + o + 1, 4).getUint32(0);
+        const payload = buf.subarray(o + 5, o + 5 + len);
+        o += 5 + len;
+        if (flag & 0x80) {
+          for (const line of new TextDecoder().decode(payload).split("\r\n")) {
+            const i = line.indexOf(":");
+            if (i < 0) continue;
+            const k = line.slice(0, i).trim().toLowerCase();
+            const v = line.slice(i + 1).trim();
+            if (k === "grpc-status") status = Number(v);
+            if (k === "grpc-message") message = decodeURIComponent(v);
+          }
+        } else out.push(payload);
+      }
+      if (status === null) return yield* new ComputeError({ grpcStatus: -1, message: "response without grpc-status trailer" });
+      if (status !== 0) return yield* new ComputeError({ grpcStatus: status, message });
+      return out;
+    });
   }
 }
 

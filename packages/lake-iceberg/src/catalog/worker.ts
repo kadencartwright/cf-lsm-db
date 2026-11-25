@@ -6,7 +6,9 @@
  * pointer chain + metadata files); DO memory only caches head pointers.
  */
 import { DurableObject } from "cloudflare:workers";
-import { R2Store } from "@slate/lsm-r2-db";
+import { type ObjectStoreShape, r2Store } from "@slate/lsm-r2-db";
+import { Effect, Layer } from "effect";
+import { FetchHttpClient } from "effect/http";
 import { type CatalogEnvVars, catalogOptionsFromEnv } from "./config.ts";
 import { type HandlerOptions, handleCatalogRequest, IcebergCatalog } from "./core.ts";
 
@@ -19,29 +21,30 @@ export interface CatalogEnv extends CatalogEnvVars {
 
 const warehouseOf = (env: CatalogEnv) => (env.CATALOG_WAREHOUSE ?? "s3://warehouse").replace(/\/$/, "");
 
-export function handlerOptions(env: CatalogEnv, store = new R2Store(env.SLATE_BUCKET)): HandlerOptions {
+/** Handler options for this environment (credential vending uses fetch). */
+export function handlerOptions(env: CatalogEnv, store: ObjectStoreShape = r2Store(env.SLATE_BUCKET)): Effect.Effect<HandlerOptions> {
   const wh = warehouseOf(env);
-  return catalogOptionsFromEnv(env, store, { prefixFor: (loc) => (loc.startsWith(wh + "/") ? loc.slice(wh.length + 1) : "") });
+  return catalogOptionsFromEnv(env, store, { prefixFor: (loc) => (loc.startsWith(wh + "/") ? loc.slice(wh.length + 1) : "") }).pipe(Effect.provide(FetchHttpClient.layer));
 }
 
 export class IcebergCatalogDO extends DurableObject<CatalogEnv> {
   private cat: IcebergCatalog;
-  private opts: HandlerOptions;
+  private opts: Promise<HandlerOptions>;
   constructor(ctx: DurableObjectState, env: CatalogEnv) {
     super(ctx, env);
     const wh = warehouseOf(env);
-    const store = new R2Store(env.SLATE_BUCKET);
+    const store = r2Store(env.SLATE_BUCKET);
     this.cat = new IcebergCatalog(store, { warehouse: `${wh}/iceberg`, keyFor: (uri) => uri.slice(wh.length + 1) });
-    this.opts = handlerOptions(env, store);
+    this.opts = Effect.runPromise(handlerOptions(env, store));
   }
-  override async fetch(req: Request) {
-    if (new URL(req.url).pathname === "/__stats") return Response.json(this.cat.stats);
-    return handleCatalogRequest(this.cat, req, this.opts);
+  override fetch(req: Request): Promise<Response> {
+    if (new URL(req.url).pathname === "/__stats") return Promise.resolve(Response.json(this.cat.stats));
+    return Effect.runPromise(Effect.flatMap(Effect.promise(() => this.opts), (opts) => handleCatalogRequest(this.cat, req, opts)));
   }
 }
 
 /** Route `/iceberg/...` to the right catalog object. */
-export function routeCatalog(req: Request, env: CatalogEnv): Promise<Response> {
+export function routeCatalog(req: Request, env: CatalogEnv): Effect.Effect<Response> {
   const u = new URL(req.url);
   const rest = u.pathname.replace(/^\/iceberg/, "");
   const parts = rest.split("/").filter(Boolean).map(decodeURIComponent);
@@ -49,5 +52,12 @@ export function routeCatalog(req: Request, env: CatalogEnv): Promise<Response> {
   const i = parts.findIndex((p) => p === "tables" || p === "views");
   const name = i >= 2 && parts[i + 1] ? `${parts[i] === "tables" ? "t" : "v"}:${parts[i - 1]}.${parts[i + 1]}` : "root";
   const target = new Request(new URL(rest + u.search, "http://catalog"), req);
-  return env.ICEBERG_CATALOG.get(env.ICEBERG_CATALOG.idFromName(name)).fetch(target);
+  return Effect.promise(() => env.ICEBERG_CATALOG.get(env.ICEBERG_CATALOG.idFromName(name)).fetch(target));
 }
+
+/**
+ * An `HttpClient` layer whose requests go straight to the catalog Durable
+ * Objects (no network hop): use it to run a `RestCatalogClient` inside the Worker.
+ */
+export const catalogHttpLayer = (env: CatalogEnv) =>
+  FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, ((url: string | URL | Request, init?: RequestInit) => Effect.runPromise(routeCatalog(new Request(url, init), env))) as typeof fetch)));

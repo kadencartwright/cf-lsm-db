@@ -51,25 +51,27 @@
  * watermark + 1 (table property `slate.export.shard.<n>`, which clients cannot
  * modify). Duplicates, overlaps and gaps are 409 regardless of client retries.
  */
-import { fromUtf8, type ObjectStore, randomId, toBase64, utf8 } from "@slate/lsm-r2-db";
+import { fromUtf8, type ObjectStoreShape, randomId, type StorageError, toBase64, utf8 } from "@slate/lsm-r2-db";
+import { Effect, Schema, Semaphore } from "effect";
 import { readAvroFile } from "../avro.ts";
-import type { CredentialIssuer } from "./credentials.ts";
+import type { AvroError } from "../errors.ts";
+import type { CredentialIssuer, VendingError } from "./credentials.ts";
 
-export class CatalogError extends Error {
-  constructor(
-    readonly status: number,
-    readonly type: string,
-    message: string,
-  ) {
-    super(message);
-  }
-  toJSON() {
+/** An Iceberg REST error: HTTP status + Iceberg error type (e.g. CommitFailedException). */
+export class CatalogError extends Schema.TaggedError<CatalogError>()("CatalogError", { status: Schema.Number, type: Schema.String, message: Schema.String }) {
+  /** The Iceberg REST error body. */
+  body() {
     return { error: { message: this.message, type: this.type, code: this.status } };
   }
 }
-const notFound = (type: string, m: string) => new CatalogError(404, type, m);
-const conflict = (m: string, type = "CommitFailedException") => new CatalogError(409, type, m);
-const bad = (m: string) => new CatalogError(400, "BadRequestException", m);
+const cerr = (status: number, type: string, message: string) => new CatalogError({ status, type, message });
+const notFound = (type: string, m: string) => cerr(404, type, m);
+const conflict = (m: string, type = "CommitFailedException") => cerr(409, type, m);
+const bad = (m: string) => cerr(400, "BadRequestException", m);
+/** Everything a catalog operation can fail with. */
+export type CatalogFailure = CatalogError | StorageError | AvroError;
+/** Run a pure step that reports invalid input by throwing a CatalogError. */
+const check = <A>(f: () => A) => Effect.try({ try: f, catch: (e) => (e instanceof CatalogError ? e : cerr(500, "ServiceFailureException", String((e as Error)?.message ?? e))) });
 
 type Json = any;
 export type Kind = "t" | "v";
@@ -120,7 +122,7 @@ interface RenameIntent {
 }
 
 export class IcebergCatalog {
-  private locks = new Map<string, Promise<unknown>>();
+  private locks = new Map<string, Semaphore.Semaphore>();
   /** Pointer records by key: an accelerator only (records are immutable once created). */
   private ptrCache = new Map<string, Pointer>();
   private topCache = new Map<string, number>();
@@ -128,7 +130,7 @@ export class IcebergCatalog {
   /** When each chain's head was last confirmed (stale-publisher fencing). */
   private observed = new Map<string, number>();
   constructor(
-    readonly store: ObjectStore,
+    readonly store: ObjectStoreShape,
     private readonly o: CatalogOptions,
   ) {}
   private now() {
@@ -150,340 +152,392 @@ export class IcebergCatalog {
     return this.o.clockSkewMs ?? 2000;
   }
 
-  private async locked<T>(key: string, f: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(key) ?? Promise.resolve();
-    const p = prev.then(f, f);
-    this.locks.set(key, p.catch(() => undefined));
-    return p;
+  /** Serialize operations on one key within this catalog instance. */
+  private locked<A, E>(key: string, f: Effect.Effect<A, E>): Effect.Effect<A, E> {
+    let sem = this.locks.get(key);
+    if (!sem) this.locks.set(key, (sem = Semaphore.makeUnsafe(1)));
+    return sem.withPermits(1)(f);
   }
-  private async getJson<T>(key: string): Promise<T | null> {
-    const b = await this.store.get(key);
-    return b ? (JSON.parse(fromUtf8(b)) as T) : null;
+  private getJson<T>(key: string): Effect.Effect<T | null, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const b = yield* this.store.get(key);
+      return b ? (JSON.parse(fromUtf8(b)) as T) : null;
+    });
   }
 
   // ---------------- namespaces ----------------
-  async listNamespaces(): Promise<string[][]> {
-    const out: string[][] = [];
-    let cursor: string | undefined;
-    do {
-      const p = await this.store.list("catalog/ns/", { cursor });
-      for (const o of p.objects) {
-        const j = await this.getJson<{ dropped?: boolean }>(o.key);
-        if (j && !j.dropped) out.push([decodeURIComponent(o.key.slice(11, -5))]);
-      }
-      cursor = p.cursor;
-    } while (cursor);
-    return out;
-  }
-  async loadNamespace(ns: string): Promise<Record<string, string>> {
-    const j = await this.getJson<{ properties?: Record<string, string>; dropped?: boolean }>(this.nsKey(ns));
-    if (!j || j.dropped) throw notFound("NoSuchNamespaceException", `Namespace does not exist: ${ns}`);
-    return j.properties ?? {};
-  }
-  async createNamespace(ns: string, properties: Record<string, string> = {}) {
-    return this.locked(`ns:${ns}`, async () => {
-      if (!(await this.store.putIfAbsent(this.nsKey(ns), utf8(JSON.stringify({ properties }))))) {
-        const j = await this.getJson<{ dropped?: boolean }>(this.nsKey(ns));
-        if (j && !j.dropped) throw conflict(`Namespace already exists: ${ns}`, "AlreadyExistsException");
-        await this.store.put(this.nsKey(ns), utf8(JSON.stringify({ properties })));
-      }
-      return { namespace: [ns], properties };
+  listNamespaces(): Effect.Effect<string[][], CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const out: string[][] = [];
+      let cursor: string | undefined;
+      do {
+        const p = yield* this.store.list("catalog/ns/", { cursor });
+        for (const o of p.objects) {
+          const j = yield* this.getJson<{ dropped?: boolean }>(o.key);
+          if (j && !j.dropped) out.push([decodeURIComponent(o.key.slice(11, -5))]);
+        }
+        cursor = p.cursor;
+      } while (cursor);
+      return out;
     });
   }
-  async updateNamespaceProperties(ns: string, removals: string[] = [], updates: Record<string, string> = {}) {
-    return this.locked(`ns:${ns}`, async () => {
-      const props = { ...(await this.loadNamespace(ns)) };
-      const removed = removals.filter((k) => k in props);
-      for (const k of removals) delete props[k];
-      Object.assign(props, updates);
-      await this.store.put(this.nsKey(ns), utf8(JSON.stringify({ properties: props })));
-      return { updated: Object.keys(updates), removed, missing: removals.filter((k) => !removed.includes(k)) };
+  loadNamespace(ns: string): Effect.Effect<Record<string, string>, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const j = yield* this.getJson<{ properties?: Record<string, string>; dropped?: boolean }>(this.nsKey(ns));
+      if (!j || j.dropped) return yield* notFound("NoSuchNamespaceException", `Namespace does not exist: ${ns}`);
+      return j.properties ?? {};
     });
   }
-  async dropNamespace(ns: string) {
-    return this.locked(`ns:${ns}`, async () => {
-      await this.loadNamespace(ns);
-      if ((await this.list("t", ns)).length || (await this.list("v", ns)).length) throw conflict(`Namespace not empty: ${ns}`, "NamespaceNotEmptyException");
-      await this.store.put(this.nsKey(ns), utf8(JSON.stringify({ dropped: true })));
+  createNamespace(ns: string, properties: Record<string, string> = {}) {
+    return Effect.gen({ self: this }, function* () {
+      return yield* this.locked(`ns:${ns}`, Effect.gen({ self: this }, function* () {
+        if (!(yield* this.store.putIfAbsent(this.nsKey(ns), utf8(JSON.stringify({ properties }))))) {
+          const j = yield* this.getJson<{ dropped?: boolean }>(this.nsKey(ns));
+          if (j && !j.dropped) return yield* conflict(`Namespace already exists: ${ns}`, "AlreadyExistsException");
+          yield* this.store.put(this.nsKey(ns), utf8(JSON.stringify({ properties })));
+        }
+        return { namespace: [ns], properties };
+      }));
+    });
+  }
+  updateNamespaceProperties(ns: string, removals: string[] = [], updates: Record<string, string> = {}) {
+    return Effect.gen({ self: this }, function* () {
+      return yield* this.locked(`ns:${ns}`, Effect.gen({ self: this }, function* () {
+        const props = { ...(yield* this.loadNamespace(ns)) };
+        const removed = removals.filter((k) => k in props);
+        for (const k of removals) delete props[k];
+        Object.assign(props, updates);
+        yield* this.store.put(this.nsKey(ns), utf8(JSON.stringify({ properties: props })));
+        return { updated: Object.keys(updates), removed, missing: removals.filter((k) => !removed.includes(k)) };
+      }));
+    });
+  }
+  dropNamespace(ns: string) {
+    return Effect.gen({ self: this }, function* () {
+      return yield* this.locked(`ns:${ns}`, Effect.gen({ self: this }, function* () {
+        yield* this.loadNamespace(ns);
+        if ((yield* this.list("t", ns)).length || (yield* this.list("v", ns)).length) return yield* conflict(`Namespace not empty: ${ns}`, "NamespaceNotEmptyException");
+        yield* this.store.put(this.nsKey(ns), utf8(JSON.stringify({ dropped: true })));
+      }));
     });
   }
 
   // ---------------- pointer chains ----------------
-  private async pointer(k: Kind, ns: string, n: string, v: number): Promise<Pointer | null> {
-    const key = this.chain(k, ns, n) + pad(v);
-    const c = this.ptrCache.get(key);
-    if (c) return c;
-    const p = await this.getJson<Pointer>(key);
-    if (p) this.ptrCache.set(key, p);
-    return p;
+  private pointer(k: Kind, ns: string, n: string, v: number): Effect.Effect<Pointer | null, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const key = this.chain(k, ns, n) + pad(v);
+      const c = this.ptrCache.get(key);
+      if (c) return c;
+      const p = yield* this.getJson<Pointer>(key);
+      if (p) this.ptrCache.set(key, p);
+      return p;
+    });
   }
-  private async findTop(k: Kind, ns: string, n: string): Promise<number> {
-    const ck = this.chain(k, ns, n);
-    let top = this.topCache.get(ck);
-    if (top === undefined) {
-      top = 0;
-      let cursor: string | undefined;
-      do {
-        const p = await this.store.list(ck, { cursor });
-        for (const o of p.objects) top = Math.max(top, Number(o.key.slice(-16)));
-        cursor = p.cursor;
-      } while (cursor);
-    }
-    // Probe forward (GET, no LIST) for records created since.
-    const at = this.now();
-    while (await this.pointer(k, ns, n, top + 1)) top++;
-    this.topCache.set(ck, top);
-    this.observed.set(ck, at); // slot top+1 was empty at (or after) `at`
-    return top;
+  private findTop(k: Kind, ns: string, n: string): Effect.Effect<number, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const ck = this.chain(k, ns, n);
+      let top = this.topCache.get(ck);
+      if (top === undefined) {
+        top = 0;
+        let cursor: string | undefined;
+        do {
+          const p = yield* this.store.list(ck, { cursor });
+          for (const o of p.objects) top = Math.max(top, Number(o.key.slice(-16)));
+          cursor = p.cursor;
+        } while (cursor);
+      }
+      // Probe forward (GET, no LIST) for records created since.
+      const at = this.now();
+      while (yield* this.pointer(k, ns, n, top + 1)) top++;
+      this.topCache.set(ck, top);
+      this.observed.set(ck, at); // slot top+1 was empty at (or after) `at`
+      return top;
+    });
   }
-  private async decision(id: string): Promise<"committed" | "aborted" | null> {
-    const d = await this.getJson<{ state: "committed" | "aborted" }>(this.decisionKey(id));
-    return d?.state ?? null;
+  private decision(id: string): Effect.Effect<"committed" | "aborted" | null, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const d = yield* this.getJson<{ state: "committed" | "aborted" }>(this.decisionKey(id));
+      return d?.state ?? null;
+    });
   }
   /** Decide a transaction (create-if-absent: the first decision wins). Returns the final decision. */
-  private async decide(id: string, state: "committed" | "aborted") {
-    if (!(await this.store.putIfAbsent(this.decisionKey(id), utf8(JSON.stringify({ state, ts: this.now() }))))) return (await this.decision(id))!;
-    if (state === "aborted") this.stats.txnAborts++;
-    return state;
+  private decide(id: string, state: "committed" | "aborted") {
+    return Effect.gen({ self: this }, function* () {
+      if (!(yield* this.store.putIfAbsent(this.decisionKey(id), utf8(JSON.stringify({ state, ts: this.now() }))))) return (yield* this.decision(id))!;
+      if (state === "aborted") this.stats.txnAborts++;
+      return state;
+    });
   }
 
-  private async head(k: Kind, ns: string, n: string): Promise<Head> {
-    const top = await this.findTop(k, ns, n);
-    let pendingTxn: Head["pendingTxn"];
-    for (let v = top; v >= 1; v--) {
-      const p = await this.pointer(k, ns, n, v);
-      if (!p) continue;
-      if (p.txn) {
-        const d = await this.decision(p.txn);
-        if (d === "aborted") continue;
-        if (d === null) {
-          pendingTxn ??= { id: p.txn, ts: p.ts };
-          continue;
+  private head(k: Kind, ns: string, n: string): Effect.Effect<Head, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const top = yield* this.findTop(k, ns, n);
+      let pendingTxn: Head["pendingTxn"];
+      for (let v = top; v >= 1; v--) {
+        const p = yield* this.pointer(k, ns, n, v);
+        if (!p) continue;
+        if (p.txn) {
+          const d = yield* this.decision(p.txn);
+          if (d === "aborted") continue;
+          if (d === null) {
+            pendingTxn ??= { id: p.txn, ts: p.ts };
+            continue;
+          }
         }
+        return { ptr: p.dropped || p.movedTo ? null : p, effV: v, top, pendingTxn };
       }
-      return { ptr: p.dropped || p.movedTo ? null : p, effV: v, top, pendingTxn };
-    }
-    return { ptr: null, effV: 0, top, pendingTxn };
+      return { ptr: null, effV: 0, top, pendingTxn };
+    });
   }
 
   /** Before writing to an object: settle a stale undecided transaction, or refuse while one is live. */
-  private async writableHead(k: Kind, ns: string, n: string): Promise<Head> {
-    let h = await this.head(k, ns, n);
-    if (h.pendingTxn) {
-      if (this.now() - h.pendingTxn.ts < TXN_TIMEOUT_MS) throw conflict(`${kindName(k)} ${ns}.${n} is locked by transaction ${h.pendingTxn.id}`);
-      await this.decide(h.pendingTxn.id, "aborted");
-      h = await this.head(k, ns, n);
-    }
-    return h;
+  private writableHead(k: Kind, ns: string, n: string): Effect.Effect<Head, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      let h = yield* this.head(k, ns, n);
+      if (h.pendingTxn) {
+        if (this.now() - h.pendingTxn.ts < TXN_TIMEOUT_MS) return yield* conflict(`${kindName(k)} ${ns}.${n} is locked by transaction ${h.pendingTxn.id}`);
+        yield* this.decide(h.pendingTxn.id, "aborted");
+        h = yield* this.head(k, ns, n);
+      }
+      return h;
+    });
   }
 
-  private async readMetadata(loc: string): Promise<Json> {
-    const b = await this.store.get(this.o.keyFor(loc));
-    if (!b) throw new CatalogError(500, "ServiceFailureException", `metadata file missing: ${loc}`);
-    return JSON.parse(fromUtf8(b));
+  private readMetadata(loc: string): Effect.Effect<Json, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const b = yield* this.store.get(this.o.keyFor(loc));
+      if (!b) return yield* cerr(500, "ServiceFailureException", `metadata file missing: ${loc}`);
+      return JSON.parse(fromUtf8(b));
+    });
   }
-  private async writeMetadata(md: Json, v: number) {
-    const loc = `${md.location}/metadata/${String(v).padStart(5, "0")}-${crypto.randomUUID()}.metadata.json`;
-    await this.store.put(this.o.keyFor(loc), utf8(JSON.stringify(md))); // unique name: artifact first
-    return loc;
+  private writeMetadata(md: Json, v: number) {
+    return Effect.gen({ self: this }, function* () {
+      const loc = `${md.location}/metadata/${String(v).padStart(5, "0")}-${crypto.randomUUID()}.metadata.json`;
+      yield* this.store.put(this.o.keyFor(loc), utf8(JSON.stringify(md))); // unique name: artifact first
+      return loc;
+    });
   }
-  private async createPointer(k: Kind, ns: string, n: string, p: Pointer) {
-    const key = this.chain(k, ns, n) + pad(p.v);
-    const ck = this.chain(k, ns, n);
-    let ok = await this.store.putIfAbsent(key, utf8(JSON.stringify(p)));
-    if (ok && this.now() - (this.observed.get(ck) ?? 0) >= this.retainMs - 2 * this.skewMs) {
-      // Long since we confirmed the head: the slot may be reclaimed history.
-      this.stats.floorChecks++;
-      const above = await this.store.list(this.floorPrefix(k, ns, n), { startAfter: this.floorPrefix(k, ns, n) + pad(p.v), limit: 1 });
-      if (above.objects.length) {
-        this.stats.staleFenced++;
-        ok = false; // garbage below the floor; reclaimed on the next pass
+  private createPointer(k: Kind, ns: string, n: string, p: Pointer) {
+    return Effect.gen({ self: this }, function* () {
+      const key = this.chain(k, ns, n) + pad(p.v);
+      const ck = this.chain(k, ns, n);
+      let ok = yield* this.store.putIfAbsent(key, utf8(JSON.stringify(p)));
+      if (ok && this.now() - (this.observed.get(ck) ?? 0) >= this.retainMs - 2 * this.skewMs) {
+        // Long since we confirmed the head: the slot may be reclaimed history.
+        this.stats.floorChecks++;
+        const above = yield* this.store.list(this.floorPrefix(k, ns, n), { startAfter: this.floorPrefix(k, ns, n) + pad(p.v), limit: 1 });
+        if (above.objects.length) {
+          this.stats.staleFenced++;
+          ok = false; // garbage below the floor; reclaimed on the next pass
+        }
       }
-    }
-    if (ok) {
-      this.ptrCache.set(key, p);
-      this.topCache.set(this.chain(k, ns, n), Math.max(this.topCache.get(this.chain(k, ns, n)) ?? 0, p.v));
-    }
-    return ok;
+      if (ok) {
+        this.ptrCache.set(key, p);
+        this.topCache.set(this.chain(k, ns, n), Math.max(this.topCache.get(this.chain(k, ns, n)) ?? 0, p.v));
+      }
+      return ok;
+    });
   }
   /** Publish a new metadata document as version v; on a lost race delete our (never visible) file. */
-  private async publish(k: Kind, ns: string, n: string, v: number, md: Json) {
-    const loc = await this.writeMetadata(md, v);
-    if (!(await this.createPointer(k, ns, n, { v, metadataLocation: loc, ts: this.now() }))) {
-      this.stats.conflicts++;
-      await this.deleteMetadata([loc]);
-      throw conflict(`Commit failed: ${kindName(k).toLowerCase()} ${ns}.${n} was concurrently updated (version ${v} taken)`);
-    }
-    return loc;
+  private publish(k: Kind, ns: string, n: string, v: number, md: Json) {
+    return Effect.gen({ self: this }, function* () {
+      const loc = yield* this.writeMetadata(md, v);
+      if (!(yield* this.createPointer(k, ns, n, { v, metadataLocation: loc, ts: this.now() }))) {
+        this.stats.conflicts++;
+        yield* this.deleteMetadata([loc]);
+        return yield* conflict(`Commit failed: ${kindName(k).toLowerCase()} ${ns}.${n} was concurrently updated (version ${v} taken)`);
+      }
+      return loc;
+    });
   }
-  private async deleteMetadata(locs: string[]) {
-    if (!locs.length) return;
-    try {
-      await this.store.delete(locs.map((l) => this.o.keyFor(l)));
-      this.stats.metadataFilesDeleted += locs.length;
-    } catch {
-      /* best effort: the orphan sweep finds anything left behind */
-    }
+  private deleteMetadata(locs: string[]) {
+    return Effect.gen({ self: this }, function* () {
+      if (!locs.length) return;
+      // best effort: the orphan sweep finds anything left behind
+      const r = yield* Effect.result(this.store.delete(locs.map((l) => this.o.keyFor(l))));
+      if (r._tag === "Success") this.stats.metadataFilesDeleted += locs.length;
+    });
   }
 
   // ---------------- listing / loading ----------------
-  async list(k: Kind, ns: string): Promise<{ namespace: string[]; name: string }[]> {
-    await this.loadNamespace(ns);
-    const names = async (prefix: string) => {
-      const out = new Set<string>();
+  list(k: Kind, ns: string): Effect.Effect<{ namespace: string[]; name: string }[], CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.loadNamespace(ns);
+      const names = (prefix: string) => Effect.gen({ self: this }, function* () {
+        const out = new Set<string>();
+        let cursor: string | undefined;
+        do {
+          const p = yield* this.store.list(prefix, { cursor });
+          for (const o of p.objects) out.add(decodeURIComponent(o.key.slice(prefix.length).split("/")[0]!.replace(/\.json$/, "")));
+          cursor = p.cursor;
+        } while (cursor);
+        return out;
+      });
+      // Settle every in-progress rename of this kind first (normally none: one LIST), including
+      // cross-namespace ones, so a listing never shows both the old and the new name.
       let cursor: string | undefined;
       do {
-        const p = await this.store.list(prefix, { cursor });
-        for (const o of p.objects) out.add(decodeURIComponent(o.key.slice(prefix.length).split("/")[0]!.replace(/\.json$/, "")));
+        const p = yield* this.store.list(`catalog/rename/${k}/`, { cursor });
+        for (const o of p.objects) {
+          const it = yield* this.getJson<RenameIntent>(o.key);
+          if (it) yield* this.settleRename(k, it);
+        }
         cursor = p.cursor;
       } while (cursor);
+      const out = [];
+      for (const n of [...(yield* names(`catalog/${k}/${enc(ns)}/`))].sort()) if ((yield* this.resolve(k, ns, n)).ptr) out.push({ namespace: [ns], name: n });
       return out;
-    };
-    // Settle every in-progress rename of this kind first (normally none: one LIST), including
-    // cross-namespace ones, so a listing never shows both the old and the new name.
-    let cursor: string | undefined;
-    do {
-      const p = await this.store.list(`catalog/rename/${k}/`, { cursor });
-      for (const o of p.objects) {
-        const it = await this.getJson<RenameIntent>(o.key);
-        if (it) await this.settleRename(k, it);
-      }
-      cursor = p.cursor;
-    } while (cursor);
-    const out = [];
-    for (const n of [...(await names(`catalog/${k}/${enc(ns)}/`))].sort()) if ((await this.resolve(k, ns, n)).ptr) out.push({ namespace: [ns], name: n });
-    return out;
+    });
   }
 
   /** Head after settling any interrupted rename that involves this name. */
-  private async resolve(k: Kind, ns: string, n: string): Promise<Head> {
-    const intent = await this.getJson<RenameIntent>(this.renameKey(k, ns, n));
-    if (intent) await this.settleRename(k, intent);
-    const h = await this.head(k, ns, n);
-    if (!h.ptr && h.top > 0) {
-      // A source tombstone whose destination intent still exists → finish that rename.
-      const p = await this.pointer(k, ns, n, h.top);
-      if (p?.movedTo) {
-        const di = await this.getJson<RenameIntent>(this.renameKey(k, p.movedTo.ns, p.movedTo.name));
-        if (di) await this.settleRename(k, di);
+  private resolve(k: Kind, ns: string, n: string): Effect.Effect<Head, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const intent = yield* this.getJson<RenameIntent>(this.renameKey(k, ns, n));
+      if (intent) yield* this.settleRename(k, intent);
+      const h = yield* this.head(k, ns, n);
+      if (!h.ptr && h.top > 0) {
+        // A source tombstone whose destination intent still exists → finish that rename.
+        const p = yield* this.pointer(k, ns, n, h.top);
+        if (p?.movedTo) {
+          const di = yield* this.getJson<RenameIntent>(this.renameKey(k, p.movedTo.ns, p.movedTo.name));
+          if (di) yield* this.settleRename(k, di);
+        }
       }
-    }
-    return h;
+      return h;
+    });
   }
 
-  async load(k: Kind, ns: string, n: string) {
-    const h = await this.resolve(k, ns, n);
-    if (!h.ptr) throw missing(k, ns, n);
-    return { "metadata-location": h.ptr.metadataLocation!, metadata: await this.readMetadata(h.ptr.metadataLocation!) };
+  load(k: Kind, ns: string, n: string) {
+    return Effect.gen({ self: this }, function* () {
+      const h = yield* this.resolve(k, ns, n);
+      if (!h.ptr) return yield* missing(k, ns, n);
+      return { "metadata-location": h.ptr.metadataLocation!, metadata: yield* this.readMetadata(h.ptr.metadataLocation!) };
+    });
   }
-  private async assertNameFree(ns: string, n: string, what: string) {
-    for (const k of ["t", "v"] as const) if ((await this.resolve(k, ns, n)).ptr) throw conflict(`${what}: ${kindName(k)} already exists: ${ns}.${n}`, "AlreadyExistsException");
+  private assertNameFree(ns: string, n: string, what: string) {
+    return Effect.gen({ self: this }, function* () {
+      for (const k of ["t", "v"] as const) if ((yield* this.resolve(k, ns, n)).ptr) return yield* conflict(`${what}: ${kindName(k)} already exists: ${ns}.${n}`, "AlreadyExistsException");
+    });
   }
 
   // ---------------- tables ----------------
-  async createTable(ns: string, req: Json) {
-    await this.loadNamespace(ns);
-    const name = req.name;
-    if (!name || !req.schema) throw bad("name and schema are required");
-    return this.locked(`t:${ns}.${name}`, async () => {
-      await this.assertNameFree(ns, name, "Cannot create table");
-      const metadata = newTableMetadata(req, `${this.o.warehouse}/${ns}/${name}`, this.now());
-      if (req["stage-create"]) return { "metadata-location": null, metadata };
-      const h = await this.writableHead("t", ns, name);
-      const loc = await this.publish("t", ns, name, h.top + 1, metadata);
-      return { "metadata-location": loc, metadata };
+  createTable(ns: string, req: Json) {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.loadNamespace(ns);
+      const name = req.name;
+      if (!name || !req.schema) return yield* bad("name and schema are required");
+      return yield* this.locked(`t:${ns}.${name}`, Effect.gen({ self: this }, function* () {
+        yield* this.assertNameFree(ns, name, "Cannot create table");
+        const metadata = yield* check(() => newTableMetadata(req, `${this.o.warehouse}/${ns}/${name}`, this.now()));
+        if (req["stage-create"]) return { "metadata-location": null, metadata };
+        const h = yield* this.writableHead("t", ns, name);
+        const loc = yield* this.publish("t", ns, name, h.top + 1, metadata);
+        return { "metadata-location": loc, metadata };
+      }));
     });
   }
 
-  async registerTable(ns: string, req: Json) {
-    await this.loadNamespace(ns);
-    if (!req.name || !req["metadata-location"]) throw bad("name and metadata-location are required");
-    return this.locked(`t:${ns}.${req.name}`, async () => {
-      await this.assertNameFree(ns, req.name, "Cannot register table");
-      const md = await this.readMetadata(req["metadata-location"]);
-      const h = await this.writableHead("t", ns, req.name);
-      if (!(await this.createPointer("t", ns, req.name, { v: h.top + 1, metadataLocation: req["metadata-location"], ts: this.now() }))) throw conflict("concurrent register");
-      return { "metadata-location": req["metadata-location"], metadata: md };
+  registerTable(ns: string, req: Json) {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.loadNamespace(ns);
+      if (!req.name || !req["metadata-location"]) return yield* bad("name and metadata-location are required");
+      return yield* this.locked(`t:${ns}.${req.name}`, Effect.gen({ self: this }, function* () {
+        yield* this.assertNameFree(ns, req.name, "Cannot register table");
+        const md = yield* this.readMetadata(req["metadata-location"]);
+        const h = yield* this.writableHead("t", ns, req.name);
+        if (!(yield* this.createPointer("t", ns, req.name, { v: h.top + 1, metadataLocation: req["metadata-location"], ts: this.now() }))) return yield* conflict("concurrent register");
+        return { "metadata-location": req["metadata-location"], metadata: md };
+      }));
     });
   }
 
-  async drop(k: Kind, ns: string, n: string) {
-    return this.locked(`${k}:${ns}.${n}`, async () => {
-      await this.resolve(k, ns, n);
-      const h = await this.writableHead(k, ns, n);
-      if (!h.ptr) throw missing(k, ns, n);
-      if (!(await this.createPointer(k, ns, n, { v: h.top + 1, metadataLocation: null, ts: this.now(), dropped: true }))) throw conflict(`concurrent update while dropping ${ns}.${n}`);
+  drop(k: Kind, ns: string, n: string) {
+    return Effect.gen({ self: this }, function* () {
+      return yield* this.locked(`${k}:${ns}.${n}`, Effect.gen({ self: this }, function* () {
+        yield* this.resolve(k, ns, n);
+        const h = yield* this.writableHead(k, ns, n);
+        if (!h.ptr) return yield* missing(k, ns, n);
+        if (!(yield* this.createPointer(k, ns, n, { v: h.top + 1, metadataLocation: null, ts: this.now(), dropped: true }))) return yield* conflict(`concurrent update while dropping ${ns}.${n}`);
+      }));
     });
   }
 
   /** Build the next metadata for one object from (requirements, updates). */
-  private async prepare(k: Kind, ns: string, n: string, req: Json) {
-    await this.resolve(k, ns, n);
-    const h = await this.writableHead(k, ns, n);
-    if (!h.ptr) throw missing(k, ns, n);
-    const base = await this.readMetadata(h.ptr.metadataLocation!);
-    for (const r of req.requirements ?? []) (k === "t" ? checkRequirement : checkViewRequirement)(r, base);
-    let md: Json = structuredClone(base);
-    const now = this.now();
-    for (const u of req.updates ?? []) md = k === "t" ? applyUpdate(md, u, now, this) : applyViewUpdate(md, u, now);
-    let expired: string[] = [];
-    if (k === "t") {
-      md["last-updated-ms"] = now;
-      const keep = Math.max(1, Number(md.properties?.["write.metadata.previous-versions-max"] ?? 100));
-      const log = [...(md["metadata-log"] ?? []), { "timestamp-ms": base["last-updated-ms"], "metadata-file": h.ptr.metadataLocation }];
-      md["metadata-log"] = log.slice(-keep);
-      if (md.properties?.["write.metadata.delete-after-commit.enabled"] === "true") expired = log.slice(0, Math.max(0, log.length - keep)).map((e: Json) => e["metadata-file"]);
-    }
-    cleanMetadata(md);
-    return { h, md, expired };
+  private prepare(k: Kind, ns: string, n: string, req: Json) {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.resolve(k, ns, n);
+      const h = yield* this.writableHead(k, ns, n);
+      if (!h.ptr) return yield* missing(k, ns, n);
+      const base = yield* this.readMetadata(h.ptr.metadataLocation!);
+      for (const r of req.requirements ?? []) yield* check(() => (k === "t" ? checkRequirement : checkViewRequirement)(r, base));
+      let md: Json = structuredClone(base);
+      const now = this.now();
+      for (const u of req.updates ?? []) md = yield* check(() => (k === "t" ? applyUpdate(md, u, now, this) : applyViewUpdate(md, u, now)));
+      let expired: string[] = [];
+      if (k === "t") {
+        md["last-updated-ms"] = now;
+        const keep = Math.max(1, Number(md.properties?.["write.metadata.previous-versions-max"] ?? 100));
+        const log = [...(md["metadata-log"] ?? []), { "timestamp-ms": base["last-updated-ms"], "metadata-file": h.ptr.metadataLocation }];
+        md["metadata-log"] = log.slice(-keep);
+        if (md.properties?.["write.metadata.delete-after-commit.enabled"] === "true") expired = log.slice(0, Math.max(0, log.length - keep)).map((e: Json) => e["metadata-file"]);
+      }
+      cleanMetadata(md);
+      return { h, md, expired };
+    });
   }
 
-  async commit(k: Kind, ns: string, n: string, req: Json) {
-    if ((req.requirements ?? []).some((r: Json) => r.type === "assert-create")) {
-      if (k !== "t") throw bad("assert-create is only supported for tables");
-      return this.createViaCommit(ns, n, req);
-    }
-    return this.locked(`${k}:${ns}.${n}`, async () => {
-      const { h, md, expired } = await this.prepare(k, ns, n, req);
-      const loc = await this.publish(k, ns, n, h.top + 1, md);
-      this.stats.commits++;
-      await this.deleteMetadata(expired);
-      return { "metadata-location": loc, metadata: md };
+  commit(k: Kind, ns: string, n: string, req: Json) {
+    return Effect.gen({ self: this }, function* () {
+      if ((req.requirements ?? []).some((r: Json) => r.type === "assert-create")) {
+        if (k !== "t") return yield* bad("assert-create is only supported for tables");
+        return yield* this.createViaCommit(ns, n, req);
+      }
+      return yield* this.locked(`${k}:${ns}.${n}`, Effect.gen({ self: this }, function* () {
+        const { h, md, expired } = yield* this.prepare(k, ns, n, req);
+        const loc = yield* this.publish(k, ns, n, h.top + 1, md);
+        this.stats.commits++;
+        yield* this.deleteMetadata(expired);
+        return { "metadata-location": loc, metadata: md };
+      }));
     });
   }
 
   /** POST /v1/transactions/commit: all table changes become visible atomically, or none do. */
-  async commitTransaction(req: Json) {
-    const changes: Json[] = req["table-changes"] ?? [];
-    if (!changes.length) throw bad("table-changes is required");
-    const ids = changes.map((c) => ({ ns: (c.identifier?.namespace ?? []).join("\u001f"), name: c.identifier?.name as string }));
-    if (ids.some((i) => !i.name)) throw bad("every table change needs an identifier");
-    if (new Set(ids.map((i) => `${i.ns}.${i.name}`)).size !== ids.length) throw bad("duplicate table in transaction");
-    // In-process locks in a canonical order; cross-process safety comes from the pointer CAS + decision record.
-    const order = [...ids].sort((a, b) => `${a.ns}.${a.name}`.localeCompare(`${b.ns}.${b.name}`));
-    const run = async () => {
-      const id = `${this.now().toString(36)}-${randomId(6)}`;
-      const prepared = [];
-      for (let i = 0; i < changes.length; i++) prepared.push({ ...ids[i]!, ...(await this.prepare("t", ids[i]!.ns, ids[i]!.name, changes[i])) });
-      const entries: { ns: string; name: string; v: number; metadataLocation: string }[] = [];
-      for (const p of prepared) entries.push({ ns: p.ns, name: p.name, v: p.h.top + 1, metadataLocation: await this.writeMetadata(p.md, p.h.top + 1) });
-      await this.store.put(this.txnKey(id), utf8(JSON.stringify({ id, ts: this.now(), tables: entries })));
-      for (const e of entries) {
-        if (!(await this.createPointer("t", e.ns, e.name, { v: e.v, metadataLocation: e.metadataLocation, ts: this.now(), txn: id }))) {
-          await this.decide(id, "aborted");
-          await this.deleteMetadata(entries.map((x) => x.metadataLocation));
-          this.stats.conflicts++;
-          throw conflict(`Transaction ${id} failed: ${e.ns}.${e.name} was concurrently updated`);
+  commitTransaction(req: Json) {
+    return Effect.gen({ self: this }, function* () {
+      const changes: Json[] = req["table-changes"] ?? [];
+      if (!changes.length) return yield* bad("table-changes is required");
+      const ids = changes.map((c) => ({ ns: (c.identifier?.namespace ?? []).join("\u001f"), name: c.identifier?.name as string }));
+      if (ids.some((i) => !i.name)) return yield* bad("every table change needs an identifier");
+      if (new Set(ids.map((i) => `${i.ns}.${i.name}`)).size !== ids.length) return yield* bad("duplicate table in transaction");
+      // In-process locks in a canonical order; cross-process safety comes from the pointer CAS + decision record.
+      const order = [...ids].sort((a, b) => `${a.ns}.${a.name}`.localeCompare(`${b.ns}.${b.name}`));
+      const run = () => Effect.gen({ self: this }, function* () {
+        const id = `${this.now().toString(36)}-${randomId(6)}`;
+        const prepared = [];
+        for (let i = 0; i < changes.length; i++) prepared.push({ ...ids[i]!, ...(yield* this.prepare("t", ids[i]!.ns, ids[i]!.name, changes[i])) });
+        const entries: { ns: string; name: string; v: number; metadataLocation: string }[] = [];
+        for (const p of prepared) entries.push({ ns: p.ns, name: p.name, v: p.h.top + 1, metadataLocation: yield* this.writeMetadata(p.md, p.h.top + 1) });
+        yield* this.store.put(this.txnKey(id), utf8(JSON.stringify({ id, ts: this.now(), tables: entries })));
+        for (const e of entries) {
+          if (!(yield* this.createPointer("t", e.ns, e.name, { v: e.v, metadataLocation: e.metadataLocation, ts: this.now(), txn: id }))) {
+            yield* this.decide(id, "aborted");
+            yield* this.deleteMetadata(entries.map((x) => x.metadataLocation));
+            this.stats.conflicts++;
+            return yield* conflict(`Transaction ${id} failed: ${e.ns}.${e.name} was concurrently updated`);
+          }
         }
-      }
-      // The commit point. If someone aborted us meanwhile (timeout), the decision says so.
-      if ((await this.decide(id, "committed")) !== "committed") throw conflict(`Transaction ${id} was aborted before it could commit`);
-      this.stats.txnCommits++;
-      for (const p of prepared) await this.deleteMetadata(p.expired);
-      return null;
-    };
-    const lockAll = order.reduceRight<() => Promise<null>>((next, t) => () => this.locked(`t:${t.ns}.${t.name}`, next), run);
-    return lockAll();
+        // The commit point. If someone aborted us meanwhile (timeout), the decision says so.
+        if ((yield* this.decide(id, "committed")) !== "committed") return yield* conflict(`Transaction ${id} was aborted before it could commit`);
+        this.stats.txnCommits++;
+        for (const p of prepared) yield* this.deleteMetadata(p.expired);
+        return null;
+      });
+      // Lock every table in a fixed order (no deadlock between overlapping transactions).
+      const lockAll = order.reduceRight((next: Effect.Effect<null, CatalogFailure>, t) => this.locked(`t:${t.ns}.${t.name}`, next), run());
+      return yield* lockAll;
+    });
   }
 
   /**
@@ -491,178 +545,197 @@ export class IcebergCatalog {
    * does not exist until this single pointer create succeeds, and the first
    * metadata already contains every update (schema, spec, properties, snapshots).
    */
-  private async createViaCommit(ns: string, name: string, req: Json) {
-    await this.loadNamespace(ns);
-    return this.locked(`t:${ns}.${name}`, async () => {
-      await this.assertNameFree(ns, name, "Cannot create table");
-      for (const r of req.requirements ?? []) if (r.type !== "assert-create") throw bad(`unsupported requirement with assert-create: ${r.type}`);
-      const now = this.now();
-      let md: Json = {
-        "format-version": 2, "table-uuid": crypto.randomUUID(), location: `${this.o.warehouse}/${ns}/${name}`, "last-sequence-number": 0,
-        "last-updated-ms": now, "last-column-id": 0, "current-schema-id": -1, schemas: [], "default-spec-id": 0,
-        "partition-specs": [{ "spec-id": 0, fields: [] }], "last-partition-id": 999, "default-sort-order-id": 0,
-        "sort-orders": [{ "order-id": 0, fields: [] }], properties: {}, "current-snapshot-id": null, refs: {}, snapshots: [],
-        statistics: [], "partition-statistics": [], "snapshot-log": [], "metadata-log": [],
-      };
-      for (const u of req.updates ?? []) md = applyUpdate(md, u, now, this);
-      if (!md.schemas.length || md["current-schema-id"] < 0) throw bad("assert-create commit must add and set a schema");
-      md["partition-specs"] = md["partition-specs"].filter((s: Json, i: number, a: Json[]) => !(s["spec-id"] === 0 && s.fields.length === 0 && a.some((x: Json) => x !== s && x["spec-id"] === 0)));
-      cleanMetadata(md);
-      const h = await this.writableHead("t", ns, name);
-      const loc = await this.publish("t", ns, name, h.top + 1, md);
-      this.stats.commits++;
-      return { "metadata-location": loc, metadata: md };
+  private createViaCommit(ns: string, name: string, req: Json) {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.loadNamespace(ns);
+      return yield* this.locked(`t:${ns}.${name}`, Effect.gen({ self: this }, function* () {
+        yield* this.assertNameFree(ns, name, "Cannot create table");
+        for (const r of req.requirements ?? []) if (r.type !== "assert-create") return yield* bad(`unsupported requirement with assert-create: ${r.type}`);
+        const now = this.now();
+        let md: Json = {
+          "format-version": 2, "table-uuid": crypto.randomUUID(), location: `${this.o.warehouse}/${ns}/${name}`, "last-sequence-number": 0,
+          "last-updated-ms": now, "last-column-id": 0, "current-schema-id": -1, schemas: [], "default-spec-id": 0,
+          "partition-specs": [{ "spec-id": 0, fields: [] }], "last-partition-id": 999, "default-sort-order-id": 0,
+          "sort-orders": [{ "order-id": 0, fields: [] }], properties: {}, "current-snapshot-id": null, refs: {}, snapshots: [],
+          statistics: [], "partition-statistics": [], "snapshot-log": [], "metadata-log": [],
+        };
+        for (const u of req.updates ?? []) md = yield* check(() => applyUpdate(md, u, now, this));
+        if (!md.schemas.length || md["current-schema-id"] < 0) return yield* bad("assert-create commit must add and set a schema");
+        md["partition-specs"] = md["partition-specs"].filter((s: Json, i: number, a: Json[]) => !(s["spec-id"] === 0 && s.fields.length === 0 && a.some((x: Json) => x !== s && x["spec-id"] === 0)));
+        cleanMetadata(md);
+        const h = yield* this.writableHead("t", ns, name);
+        const loc = yield* this.publish("t", ns, name, h.top + 1, md);
+        this.stats.commits++;
+        return { "metadata-location": loc, metadata: md };
+      }));
     });
   }
 
   // ---------------- views ----------------
-  async createView(ns: string, req: Json) {
-    await this.loadNamespace(ns);
-    const name = req.name;
-    if (!name || !req.schema || !req["view-version"]) throw bad("name, schema and view-version are required");
-    return this.locked(`v:${ns}.${name}`, async () => {
-      await this.assertNameFree(ns, name, "Cannot create view");
-      const now = this.now();
-      const schema = { ...req.schema, "schema-id": req.schema["schema-id"] ?? 0 };
-      const version = { ...req["view-version"], "version-id": 1, "schema-id": schema["schema-id"], "timestamp-ms": req["view-version"]["timestamp-ms"] ?? now };
-      const metadata = {
-        "view-uuid": crypto.randomUUID(),
-        "format-version": 1,
-        location: req.location ?? `${this.o.warehouse}/${ns}/${name}`,
-        "current-version-id": 1,
-        versions: [version],
-        "version-log": [{ "version-id": 1, "timestamp-ms": version["timestamp-ms"] }],
-        schemas: [schema],
-        properties: req.properties ?? {},
-      };
-      const h = await this.writableHead("v", ns, name);
-      const loc = await this.publish("v", ns, name, h.top + 1, metadata);
-      return { "metadata-location": loc, metadata };
+  createView(ns: string, req: Json) {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.loadNamespace(ns);
+      const name = req.name;
+      if (!name || !req.schema || !req["view-version"]) return yield* bad("name, schema and view-version are required");
+      return yield* this.locked(`v:${ns}.${name}`, Effect.gen({ self: this }, function* () {
+        yield* this.assertNameFree(ns, name, "Cannot create view");
+        const now = this.now();
+        const schema = { ...req.schema, "schema-id": req.schema["schema-id"] ?? 0 };
+        const version = { ...req["view-version"], "version-id": 1, "schema-id": schema["schema-id"], "timestamp-ms": req["view-version"]["timestamp-ms"] ?? now };
+        const metadata = {
+          "view-uuid": crypto.randomUUID(),
+          "format-version": 1,
+          location: req.location ?? `${this.o.warehouse}/${ns}/${name}`,
+          "current-version-id": 1,
+          versions: [version],
+          "version-log": [{ "version-id": 1, "timestamp-ms": version["timestamp-ms"] }],
+          schemas: [schema],
+          properties: req.properties ?? {},
+        };
+        const h = yield* this.writableHead("v", ns, name);
+        const loc = yield* this.publish("v", ns, name, h.top + 1, metadata);
+        return { "metadata-location": loc, metadata };
+      }));
     });
   }
 
   // ---------------- rename ----------------
-  async rename(k: Kind, req: Json) {
-    const src = { ns: (req.source?.namespace ?? []).join("\u001f"), name: req.source?.name as string };
-    const dst = { ns: (req.destination?.namespace ?? []).join("\u001f"), name: req.destination?.name as string };
-    if (!src.name || !dst.name) throw bad("source and destination are required");
-    await this.loadNamespace(dst.ns);
-    return this.locked(`${k}:${src.ns}.${src.name}`, () =>
-      this.locked(`${k}:${dst.ns}.${dst.name}`, async () => {
-        await this.resolve(k, src.ns, src.name);
-        const sh = await this.writableHead(k, src.ns, src.name);
-        if (!sh.ptr) throw missing(k, src.ns, src.name);
-        await this.assertNameFree(dst.ns, dst.name, "Cannot rename");
-        const intent: RenameIntent = { id: randomId(6), from: { ...src, v: sh.top }, to: dst, metadataLocation: sh.ptr.metadataLocation!, ts: this.now() };
-        // (1) reserve the destination
-        if (!(await this.store.putIfAbsent(this.renameKey(k, dst.ns, dst.name), utf8(JSON.stringify(intent))))) throw conflict(`rename target ${dst.ns}.${dst.name} is busy`, "AlreadyExistsException");
-        // (2..4) shared with crash recovery
-        if ((await this.settleRename(k, intent)) !== "completed") throw conflict(`rename aborted: ${src.ns}.${src.name} changed concurrently`);
-        this.stats.renames++;
-      }),
-    );
+  rename(k: Kind, req: Json) {
+    return Effect.gen({ self: this }, function* () {
+      const src = { ns: (req.source?.namespace ?? []).join("\u001f"), name: req.source?.name as string };
+      const dst = { ns: (req.destination?.namespace ?? []).join("\u001f"), name: req.destination?.name as string };
+      if (!src.name || !dst.name) return yield* bad("source and destination are required");
+      yield* this.loadNamespace(dst.ns);
+      return yield* this.locked(
+        `${k}:${src.ns}.${src.name}`,
+        this.locked(`${k}:${dst.ns}.${dst.name}`, Effect.gen({ self: this }, function* () {
+          yield* this.resolve(k, src.ns, src.name);
+          const sh = yield* this.writableHead(k, src.ns, src.name);
+          if (!sh.ptr) return yield* missing(k, src.ns, src.name);
+          yield* this.assertNameFree(dst.ns, dst.name, "Cannot rename");
+          const intent: RenameIntent = { id: randomId(6), from: { ...src, v: sh.top }, to: dst, metadataLocation: sh.ptr.metadataLocation!, ts: this.now() };
+          // (1) reserve the destination
+          if (!(yield* this.store.putIfAbsent(this.renameKey(k, dst.ns, dst.name), utf8(JSON.stringify(intent))))) return yield* conflict(`rename target ${dst.ns}.${dst.name} is busy`, "AlreadyExistsException");
+          // (2..4) shared with crash recovery
+          if ((yield* this.settleRename(k, intent)) !== "completed") return yield* conflict(`rename aborted: ${src.ns}.${src.name} changed concurrently`);
+          this.stats.renames++;
+        })),
+      );
+    });
   }
 
   /** Complete or abort a rename from its intent. Idempotent; safe to run concurrently or after a crash. */
-  private async settleRename(k: Kind, it: RenameIntent): Promise<"completed" | "aborted"> {
-    const tombV = it.from.v + 1;
-    let tomb = await this.pointer(k, it.from.ns, it.from.name, tombV);
-    if (!tomb) {
-      // (2) place the source tombstone (same record whoever writes it)
-      await this.createPointer(k, it.from.ns, it.from.name, { v: tombV, metadataLocation: null, ts: it.ts, movedTo: it.to });
-      tomb = await this.pointer(k, it.from.ns, it.from.name, tombV);
-    }
-    const ours = !!tomb?.movedTo && tomb.movedTo.ns === it.to.ns && tomb.movedTo.name === it.to.name;
-    if (ours) {
-      // (3) materialize the destination (continue its chain; never reuse a version)
-      const dh = await this.head(k, it.to.ns, it.to.name);
-      if (!dh.ptr || dh.ptr.metadataLocation !== it.metadataLocation) await this.createPointer(k, it.to.ns, it.to.name, { v: dh.top + 1, metadataLocation: it.metadataLocation, ts: it.ts });
-    }
-    // (4) release the reservation (only the intent with this id)
-    const cur = await this.getJson<RenameIntent>(this.renameKey(k, it.to.ns, it.to.name));
-    if (cur?.id === it.id) await this.store.delete([this.renameKey(k, it.to.ns, it.to.name)]);
-    return ours ? "completed" : "aborted";
+  private settleRename(k: Kind, it: RenameIntent): Effect.Effect<"completed" | "aborted", CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const tombV = it.from.v + 1;
+      let tomb = yield* this.pointer(k, it.from.ns, it.from.name, tombV);
+      if (!tomb) {
+        // (2) place the source tombstone (same record whoever writes it)
+        yield* this.createPointer(k, it.from.ns, it.from.name, { v: tombV, metadataLocation: null, ts: it.ts, movedTo: it.to });
+        tomb = yield* this.pointer(k, it.from.ns, it.from.name, tombV);
+      }
+      const ours = !!tomb?.movedTo && tomb.movedTo.ns === it.to.ns && tomb.movedTo.name === it.to.name;
+      if (ours) {
+        // (3) materialize the destination (continue its chain; never reuse a version)
+        const dh = yield* this.head(k, it.to.ns, it.to.name);
+        if (!dh.ptr || dh.ptr.metadataLocation !== it.metadataLocation) yield* this.createPointer(k, it.to.ns, it.to.name, { v: dh.top + 1, metadataLocation: it.metadataLocation, ts: it.ts });
+      }
+      // (4) release the reservation (only the intent with this id)
+      const cur = yield* this.getJson<RenameIntent>(this.renameKey(k, it.to.ns, it.to.name));
+      if (cur?.id === it.id) yield* this.store.delete([this.renameKey(k, it.to.ns, it.to.name)]);
+      return ours ? "completed" : "aborted";
+    });
   }
 
   // ---------------- maintenance ----------------
 
   /** Reclaim pointer history below the effective head (see file header). */
-  async reclaimPointers(k: Kind, ns: string, n: string) {
-    return this.locked(`${k}:${ns}.${n}`, async () => {
-      if (await this.getJson(this.renameKey(k, ns, n))) return { floor: 0, deleted: 0, skipped: "rename-intent" };
-      const h = await this.head(k, ns, n);
-      if (h.pendingTxn) return { floor: 0, deleted: 0, skipped: "pending-transaction" };
-      const F = h.effV;
-      if (F <= 1) return { floor: 0, deleted: 0 };
-      const below = await this.pointer(k, ns, n, F - 1);
-      if (below && below.ts + this.retainMs + this.skewMs > this.now()) return { floor: 0, deleted: 0, skipped: "history-too-young" };
-      const fp = this.floorPrefix(k, ns, n);
-      await this.store.putIfAbsent(fp + pad(F), utf8(JSON.stringify({ floor: F, ts: this.now() })));
-      let deleted = 0;
-      for (const [prefix, stop] of [[this.chain(k, ns, n), this.chain(k, ns, n) + pad(F)], [fp, fp + pad(F)]] as const) {
-        let cursor: string | undefined;
-        do {
-          const p = await this.store.list(prefix, { cursor });
-          const ks = p.objects.map((o) => o.key).filter((x) => x < stop);
-          if (ks.length) {
-            await this.store.delete(ks);
-            deleted += ks.length;
-            for (const x of ks) this.ptrCache.delete(x);
-          }
-          cursor = p.objects.length && p.objects[p.objects.length - 1]!.key < stop ? p.cursor : undefined;
-        } while (cursor);
-      }
-      this.stats.pointersReclaimed += deleted;
-      return { floor: F, deleted };
+  reclaimPointers(k: Kind, ns: string, n: string) {
+    return Effect.gen({ self: this }, function* () {
+      return yield* this.locked(`${k}:${ns}.${n}`, Effect.gen({ self: this }, function* () {
+        if (yield* this.getJson(this.renameKey(k, ns, n))) return { floor: 0, deleted: 0, skipped: "rename-intent" };
+        const h = yield* this.head(k, ns, n);
+        if (h.pendingTxn) return { floor: 0, deleted: 0, skipped: "pending-transaction" };
+        const F = h.effV;
+        if (F <= 1) return { floor: 0, deleted: 0 };
+        const below = yield* this.pointer(k, ns, n, F - 1);
+        if (below && below.ts + this.retainMs + this.skewMs > this.now()) return { floor: 0, deleted: 0, skipped: "history-too-young" };
+        const fp = this.floorPrefix(k, ns, n);
+        yield* this.store.putIfAbsent(fp + pad(F), utf8(JSON.stringify({ floor: F, ts: this.now() })));
+        let deleted = 0;
+        for (const [prefix, stop] of [[this.chain(k, ns, n), this.chain(k, ns, n) + pad(F)], [fp, fp + pad(F)]] as const) {
+          let cursor: string | undefined;
+          do {
+            const p = yield* this.store.list(prefix, { cursor });
+            const ks = p.objects.map((o) => o.key).filter((x) => x < stop);
+            if (ks.length) {
+              yield* this.store.delete(ks);
+              deleted += ks.length;
+              for (const x of ks) this.ptrCache.delete(x);
+            }
+            cursor = p.objects.length && p.objects[p.objects.length - 1]!.key < stop ? p.cursor : undefined;
+          } while (cursor);
+        }
+        this.stats.pointersReclaimed += deleted;
+        return { floor: F, deleted };
+      }));
     });
   }
 
-  private async floorOf(k: Kind, ns: string, n: string) {
-    let f = 0;
-    let cursor: string | undefined;
-    do {
-      const p = await this.store.list(this.floorPrefix(k, ns, n), { cursor });
-      for (const o of p.objects) f = Math.max(f, Number(o.key.slice(-16)));
-      cursor = p.cursor;
-    } while (cursor);
-    return f;
+  private floorOf(k: Kind, ns: string, n: string) {
+    return Effect.gen({ self: this }, function* () {
+      let f = 0;
+      let cursor: string | undefined;
+      do {
+        const p = yield* this.store.list(this.floorPrefix(k, ns, n), { cursor });
+        for (const o of p.objects) f = Math.max(f, Number(o.key.slice(-16)));
+        cursor = p.cursor;
+      } while (cursor);
+      return f;
+    });
   }
 
   // ---- query leases: pin a snapshot against expiry while a query runs ----
-  async acquireQueryLease(ns: string, n: string, ttlMs = 10 * 60_000) {
-    if (!(ttlMs > 0 && ttlMs <= 24 * 3600_000)) throw bad("ttlMs out of range");
-    for (let i = 0; i < 5; i++) {
-      const { metadata } = await this.load("t", ns, n);
-      const snapshotId = metadata["current-snapshot-id"] ?? null;
-      const id = `${this.now().toString(36)}-${randomId(6)}`;
-      const lease = { id, snapshotId, expiresAt: this.now() + ttlMs };
-      await this.store.putIfAbsent(this.leasePrefix(ns, n) + id, utf8(JSON.stringify(lease)));
-      // Expiry only removes non-current snapshots and validates "main unchanged" at commit, so a
-      // lease on the snapshot that is still current after the lease exists is safe.
-      const again = await this.load("t", ns, n);
-      if ((again.metadata["current-snapshot-id"] ?? null) === snapshotId) return { ...lease, metadataLocation: again["metadata-location"] };
-      await this.store.delete([this.leasePrefix(ns, n) + id]);
-    }
-    throw conflict("table is changing too fast to pin a snapshot; retry");
-  }
-  async releaseQueryLease(ns: string, n: string, id: string) {
-    await this.store.delete([this.leasePrefix(ns, n) + id]);
-  }
-  private async liveLeases(ns: string, n: string) {
-    const live: { id: string; snapshotId: number | null; expiresAt: number }[] = [];
-    const dead: string[] = [];
-    let cursor: string | undefined;
-    do {
-      const p = await this.store.list(this.leasePrefix(ns, n), { cursor });
-      for (const o of p.objects) {
-        const l = await this.getJson<{ id: string; snapshotId: number | null; expiresAt: number }>(o.key);
-        if (l && l.expiresAt + this.skewMs > this.now()) live.push(l);
-        else dead.push(o.key);
+  acquireQueryLease(ns: string, n: string, ttlMs = 10 * 60_000) {
+    return Effect.gen({ self: this }, function* () {
+      if (!(ttlMs > 0 && ttlMs <= 24 * 3600_000)) return yield* bad("ttlMs out of range");
+      for (let i = 0; i < 5; i++) {
+        const { metadata } = yield* this.load("t", ns, n);
+        const snapshotId = metadata["current-snapshot-id"] ?? null;
+        const id = `${this.now().toString(36)}-${randomId(6)}`;
+        const lease = { id, snapshotId, expiresAt: this.now() + ttlMs };
+        yield* this.store.putIfAbsent(this.leasePrefix(ns, n) + id, utf8(JSON.stringify(lease)));
+        // Expiry only removes non-current snapshots and validates "main unchanged" at commit, so a
+        // lease on the snapshot that is still current after the lease exists is safe.
+        const again = yield* this.load("t", ns, n);
+        if ((again.metadata["current-snapshot-id"] ?? null) === snapshotId) return { ...lease, metadataLocation: again["metadata-location"] };
+        yield* this.store.delete([this.leasePrefix(ns, n) + id]);
       }
-      cursor = p.cursor;
-    } while (cursor);
-    if (dead.length) await this.store.delete(dead);
-    return live;
+      return yield* conflict("table is changing too fast to pin a snapshot; retry");
+    });
+  }
+  releaseQueryLease(ns: string, n: string, id: string) {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.store.delete([this.leasePrefix(ns, n) + id]);
+    });
+  }
+  private liveLeases(ns: string, n: string) {
+    return Effect.gen({ self: this }, function* () {
+      const live: { id: string; snapshotId: number | null; expiresAt: number }[] = [];
+      const dead: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const p = yield* this.store.list(this.leasePrefix(ns, n), { cursor });
+        for (const o of p.objects) {
+          const l = yield* this.getJson<{ id: string; snapshotId: number | null; expiresAt: number }>(o.key);
+          if (l && l.expiresAt + this.skewMs > this.now()) live.push(l);
+          else dead.push(o.key);
+        }
+        cursor = p.cursor;
+      } while (cursor);
+      if (dead.length) yield* this.store.delete(dead);
+      return live;
+    });
   }
 
   /**
@@ -671,65 +744,68 @@ export class IcebergCatalog {
    * snapshot pinned by a live query lease. Commits remove-snapshots guarded by
    * assert-ref-snapshot-id(main), so a concurrent append makes it retry, never lose data.
    */
-  async expireSnapshots(ns: string, n: string, o: { maxSnapshotAgeMs?: number; minSnapshotsToKeep?: number } = {}) {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const { metadata: md } = await this.load("t", ns, n);
-      const now = this.now();
-      const maxAge = o.maxSnapshotAgeMs ?? Number(md.properties?.["history.expire.max-snapshot-age-ms"] ?? 5 * 86_400_000);
-      const minKeep = o.minSnapshotsToKeep ?? Number(md.properties?.["history.expire.min-snapshots-to-keep"] ?? 1);
-      const keep = new Set<number>();
-      for (const r of Object.values(md.refs ?? {}) as Json[]) keep.add(r["snapshot-id"]);
-      const byId = new Map<number, Json>(md.snapshots.map((x: Json) => [x["snapshot-id"], x]));
-      let cur = md["current-snapshot-id"];
-      for (let i = 0; i < minKeep && cur !== null && cur !== undefined; i++) {
-        keep.add(cur);
-        cur = byId.get(cur)?.["parent-snapshot-id"];
+  expireSnapshots(ns: string, n: string, o: { maxSnapshotAgeMs?: number; minSnapshotsToKeep?: number } = {}) {
+    return Effect.gen({ self: this }, function* () {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { metadata: md } = yield* this.load("t", ns, n);
+        const now = this.now();
+        const maxAge = o.maxSnapshotAgeMs ?? Number(md.properties?.["history.expire.max-snapshot-age-ms"] ?? 5 * 86_400_000);
+        const minKeep = o.minSnapshotsToKeep ?? Number(md.properties?.["history.expire.min-snapshots-to-keep"] ?? 1);
+        const keep = new Set<number>();
+        for (const r of Object.values(md.refs ?? {}) as Json[]) keep.add(r["snapshot-id"]);
+        const byId = new Map<number, Json>(md.snapshots.map((x: Json) => [x["snapshot-id"], x]));
+        let cur = md["current-snapshot-id"];
+        for (let i = 0; i < minKeep && cur !== null && cur !== undefined; i++) {
+          keep.add(cur);
+          cur = byId.get(cur)?.["parent-snapshot-id"];
+        }
+        for (const x of md.snapshots) if (x["timestamp-ms"] > now - maxAge) keep.add(x["snapshot-id"]);
+        const leases = yield* this.liveLeases(ns, n);
+        for (const l of leases) if (l.snapshotId !== null) keep.add(l.snapshotId);
+        const remove = md.snapshots.map((x: Json) => x["snapshot-id"]).filter((id: number) => !keep.has(id));
+        if (!remove.length) return { expired: 0, kept: keep.size, leases: leases.length };
+        const r = yield* Effect.result(this.commit("t", ns, n, { requirements: [{ type: "assert-ref-snapshot-id", ref: "main", "snapshot-id": md["current-snapshot-id"] ?? null }], updates: [{ action: "remove-snapshots", "snapshot-ids": remove }] }));
+        if (r._tag === "Success") {
+          this.stats.snapshotsExpired += remove.length;
+          return { expired: remove.length, kept: keep.size, leases: leases.length };
+        }
+        if (!(r.failure._tag === "CatalogError" && r.failure.status === 409)) return yield* Effect.fail(r.failure);
       }
-      for (const x of md.snapshots) if (x["timestamp-ms"] > now - maxAge) keep.add(x["snapshot-id"]);
-      const leases = await this.liveLeases(ns, n);
-      for (const l of leases) if (l.snapshotId !== null) keep.add(l.snapshotId);
-      const remove = md.snapshots.map((x: Json) => x["snapshot-id"]).filter((id: number) => !keep.has(id));
-      if (!remove.length) return { expired: 0, kept: keep.size, leases: leases.length };
-      try {
-        await this.commit("t", ns, n, { requirements: [{ type: "assert-ref-snapshot-id", ref: "main", "snapshot-id": md["current-snapshot-id"] ?? null }], updates: [{ action: "remove-snapshots", "snapshot-ids": remove }] });
-        this.stats.snapshotsExpired += remove.length;
-        return { expired: remove.length, kept: keep.size, leases: leases.length };
-      } catch (x) {
-        if (!(x instanceof CatalogError && x.status === 409)) throw x;
-      }
-    }
-    throw conflict("snapshot expiry kept losing to concurrent commits");
+      return yield* conflict("snapshot expiry kept losing to concurrent commits");
+    });
   }
 
   /** Every data/delete file, manifest and manifest list reachable from the given snapshots. */
-  async reachableFiles(snapshots: Json[]): Promise<Set<string>> {
-    const out = new Set<string>();
-    const seenManifests = new Set<string>();
-    for (const snap of snapshots) {
-      const ml = snap["manifest-list"];
-      if (!ml) continue;
-      out.add(this.o.keyFor(ml));
-      const b = await this.store.get(this.o.keyFor(ml));
-      if (!b) throw new CatalogError(500, "ServiceFailureException", `manifest list missing: ${ml} (refusing to clean up)`);
-      const list = await readAvroFile(b);
-      const mpName = fieldName(list.schema, 500);
-      for (const r of list.records) {
-        const path = String((r as Json)[mpName]);
-        out.add(this.o.keyFor(path));
-        if (seenManifests.has(path)) continue;
-        seenManifests.add(path);
-        const mb = await this.store.get(this.o.keyFor(path));
-        if (!mb) throw new CatalogError(500, "ServiceFailureException", `manifest missing: ${path} (refusing to clean up)`);
-        const mf = await readAvroFile(mb);
-        const stName = fieldName(mf.schema, 0);
-        const dfName = fieldName(mf.schema, 2);
-        const dfType = (mf.schema as Json).fields.find((f: Json) => f["field-id"] === 2).type;
-        const fpName = fieldName(dfType, 100);
-        // status 2 = DELETED in that snapshot (the file may still be live in an older retained one).
-        for (const e of mf.records as Json[]) if (e[stName] !== 2) out.add(this.o.keyFor(String(e[dfName][fpName])));
+  reachableFiles(snapshots: Json[]): Effect.Effect<Set<string>, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const out = new Set<string>();
+      const seenManifests = new Set<string>();
+      for (const snap of snapshots) {
+        const ml = snap["manifest-list"];
+        if (!ml) continue;
+        out.add(this.o.keyFor(ml));
+        const b = yield* this.store.get(this.o.keyFor(ml));
+        if (!b) return yield* cerr(500, "ServiceFailureException", `manifest list missing: ${ml} (refusing to clean up)`);
+        const list = yield* readAvroFile(b);
+        const mpName = yield* check(() => fieldName(list.schema, 500));
+        for (const r of list.records) {
+          const path = String((r as Json)[mpName]);
+          out.add(this.o.keyFor(path));
+          if (seenManifests.has(path)) continue;
+          seenManifests.add(path);
+          const mb = yield* this.store.get(this.o.keyFor(path));
+          if (!mb) return yield* cerr(500, "ServiceFailureException", `manifest missing: ${path} (refusing to clean up)`);
+          const mf = yield* readAvroFile(mb);
+          const stName = yield* check(() => fieldName(mf.schema, 0));
+          const dfName = yield* check(() => fieldName(mf.schema, 2));
+          const dfType = (mf.schema as Json).fields.find((f: Json) => f["field-id"] === 2).type;
+          const fpName = yield* check(() => fieldName(dfType, 100));
+          // status 2 = DELETED in that snapshot (the file may still be live in an older retained one).
+          for (const e of mf.records as Json[]) if (e[stName] !== 2) out.add(this.o.keyFor(String(e[dfName][fpName])));
+        }
       }
-    }
-    return out;
+      return out;
+    });
   }
 
   /**
@@ -739,61 +815,65 @@ export class IcebergCatalog {
    * because the latest snapshot does not reference it; metadata JSON files are
    * handled by sweepOrphanMetadata.
    */
-  async removeUnreachableFiles(ns: string, n: string, graceMs = ORPHAN_GRACE_MS) {
-    const collect = async () => {
-      const h = await this.head("t", ns, n);
-      if (!h.ptr) throw missing("t", ns, n);
-      const md = await this.readMetadata(h.ptr.metadataLocation!);
-      const snaps: Json[] = [...md.snapshots];
-      for (let v = h.top; v > h.effV; v--) {
-        const p = await this.pointer("t", ns, n, v);
-        if (p?.txn && p.metadataLocation && (await this.decision(p.txn)) !== "aborted") snaps.push(...(await this.readMetadata(p.metadataLocation)).snapshots);
-      }
-      const keep = await this.reachableFiles(snaps);
-      for (const st of [...(md.statistics ?? []), ...(md["partition-statistics"] ?? [])]) if (st["statistics-path"]) keep.add(this.o.keyFor(st["statistics-path"]));
-      return { md, keep, ptrV: h.effV };
-    };
-    const first = await collect();
-    const prefix = this.o.keyFor(`${first.md.location}/`);
-    const cand: { key: string; size: number }[] = [];
-    let cursor: string | undefined;
-    do {
-      const p = await this.store.list(prefix, { cursor });
-      for (const o of p.objects) if (!o.key.endsWith(".metadata.json") && !first.keep.has(o.key) && o.uploaded + graceMs <= this.now()) cand.push({ key: o.key, size: o.size });
-      cursor = p.cursor;
-    } while (cursor);
-    // Re-check against the head after listing: a commit that landed meanwhile may reference more files.
-    const second = await collect();
-    const dead = cand.filter((c) => !second.keep.has(c.key));
-    for (let i = 0; i < dead.length; i += 1000) await this.store.delete(dead.slice(i, i + 1000).map((d) => d.key));
-    this.stats.filesDeleted += dead.length;
-    return { deleted: dead.length, bytes: dead.reduce((a, d) => a + d.size, 0), reachable: second.keep.size };
+  removeUnreachableFiles(ns: string, n: string, graceMs = ORPHAN_GRACE_MS) {
+    return Effect.gen({ self: this }, function* () {
+      const collect = () => Effect.gen({ self: this }, function* () {
+        const h = yield* this.head("t", ns, n);
+        if (!h.ptr) return yield* missing("t", ns, n);
+        const md = yield* this.readMetadata(h.ptr.metadataLocation!);
+        const snaps: Json[] = [...md.snapshots];
+        for (let v = h.top; v > h.effV; v--) {
+          const p = yield* this.pointer("t", ns, n, v);
+          if (p?.txn && p.metadataLocation && (yield* this.decision(p.txn)) !== "aborted") snaps.push(...(yield* this.readMetadata(p.metadataLocation)).snapshots);
+        }
+        const keep = yield* this.reachableFiles(snaps);
+        for (const st of [...(md.statistics ?? []), ...(md["partition-statistics"] ?? [])]) if (st["statistics-path"]) keep.add(this.o.keyFor(st["statistics-path"]));
+        return { md, keep, ptrV: h.effV };
+      });
+      const first = yield* collect();
+      const prefix = this.o.keyFor(`${first.md.location}/`);
+      const cand: { key: string; size: number }[] = [];
+      let cursor: string | undefined;
+      do {
+        const p = yield* this.store.list(prefix, { cursor });
+        for (const o of p.objects) if (!o.key.endsWith(".metadata.json") && !first.keep.has(o.key) && o.uploaded + graceMs <= this.now()) cand.push({ key: o.key, size: o.size });
+        cursor = p.cursor;
+      } while (cursor);
+      // Re-check against the head after listing: a commit that landed meanwhile may reference more files.
+      const second = yield* collect();
+      const dead = cand.filter((c) => !second.keep.has(c.key));
+      for (let i = 0; i < dead.length; i += 1000) yield* this.store.delete(dead.slice(i, i + 1000).map((d) => d.key));
+      this.stats.filesDeleted += dead.length;
+      return { deleted: dead.length, bytes: dead.reduce((a, d) => a + d.size, 0), reachable: second.keep.size };
+    });
   }
   /**
    * Delete metadata files under a table's location that no pointer, live
    * transaction or metadata-log entry references and that are older than the
    * grace period (leftovers from a crash between "write file" and "create pointer").
    */
-  async sweepOrphanMetadata(ns: string, n: string, graceMs = ORPHAN_GRACE_MS) {
-    const { metadata } = await this.load("t", ns, n);
-    const keep = new Set<string>((metadata["metadata-log"] ?? []).map((e: Json) => this.o.keyFor(e["metadata-file"])));
-    const h = await this.head("t", ns, n);
-    const floor = Math.max(1, await this.floorOf("t", ns, n));
-    for (let v = h.top; v >= floor; v--) {
-      const p = await this.pointer("t", ns, n, v);
-      if (p?.metadataLocation && !(p.txn && (await this.decision(p.txn)) === "aborted")) keep.add(this.o.keyFor(p.metadataLocation));
-    }
-    const prefix = this.o.keyFor(`${metadata.location}/metadata/`);
-    const dead: string[] = [];
-    let cursor: string | undefined;
-    do {
-      const p = await this.store.list(prefix, { cursor });
-      for (const o of p.objects) if (o.key.endsWith(".metadata.json") && !keep.has(o.key) && o.uploaded + graceMs <= this.now()) dead.push(o.key);
-      cursor = p.cursor;
-    } while (cursor);
-    if (dead.length) await this.store.delete(dead);
-    this.stats.metadataFilesDeleted += dead.length;
-    return { deleted: dead.length, kept: keep.size };
+  sweepOrphanMetadata(ns: string, n: string, graceMs = ORPHAN_GRACE_MS) {
+    return Effect.gen({ self: this }, function* () {
+      const { metadata } = yield* this.load("t", ns, n);
+      const keep = new Set<string>((metadata["metadata-log"] ?? []).map((e: Json) => this.o.keyFor(e["metadata-file"])));
+      const h = yield* this.head("t", ns, n);
+      const floor = Math.max(1, yield* this.floorOf("t", ns, n));
+      for (let v = h.top; v >= floor; v--) {
+        const p = yield* this.pointer("t", ns, n, v);
+        if (p?.metadataLocation && !(p.txn && (yield* this.decision(p.txn)) === "aborted")) keep.add(this.o.keyFor(p.metadataLocation));
+      }
+      const prefix = this.o.keyFor(`${metadata.location}/metadata/`);
+      const dead: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const p = yield* this.store.list(prefix, { cursor });
+        for (const o of p.objects) if (o.key.endsWith(".metadata.json") && !keep.has(o.key) && o.uploaded + graceMs <= this.now()) dead.push(o.key);
+        cursor = p.cursor;
+      } while (cursor);
+      if (dead.length) yield* this.store.delete(dead);
+      this.stats.metadataFilesDeleted += dead.length;
+      return { deleted: dead.length, kept: keep.size };
+    });
   }
 
   /** Called by applyUpdate for each added snapshot: the server-side exactly-once export guard. */
@@ -1039,7 +1119,7 @@ function applyViewUpdate(md: Json, u: Json, now: number): Json {
 /** Strip transient bookkeeping fields before a metadata document is persisted/returned. */
 function fieldName(schema: Json, id: number): string {
   const f = (schema?.fields ?? []).find((x: Json) => x["field-id"] === id);
-  if (!f) throw new CatalogError(500, "ServiceFailureException", `avro schema lacks field-id ${id}`);
+  if (!f) throw cerr(500, "ServiceFailureException", `avro schema lacks field-id ${id}`);
   return f.name;
 }
 
@@ -1081,24 +1161,25 @@ interface TokenClaims {
 }
 
 const b64url = (b: Uint8Array) => toBase64(b).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-async function hmac(secret: string, msg: string) {
-  const k = await crypto.subtle.importKey("raw", utf8(secret) as Uint8Array<ArrayBuffer>, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return b64url(new Uint8Array(await crypto.subtle.sign("HMAC", k, utf8(msg) as Uint8Array<ArrayBuffer>)));
+const hmac = (secret: string, msg: string) =>
+  Effect.promise(async () => {
+    const k = await crypto.subtle.importKey("raw", utf8(secret) as Uint8Array<ArrayBuffer>, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    return b64url(new Uint8Array(await crypto.subtle.sign("HMAC", k, utf8(msg) as Uint8Array<ArrayBuffer>)));
+  });
+export function issueToken(a: AuthOptions, sub: string, role: Role, now = Date.now(), ns?: string[]) {
+  return Effect.gen(function* () {
+    const claims: TokenClaims = { sub, role, ...(ns ? { ns } : {}), iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + (a.tokenTtlSeconds ?? 3600), jti: randomId(8) };
+    const body = b64url(utf8(JSON.stringify(claims)));
+    return `${body}.${yield* hmac(a.secret, body)}`;
+  });
 }
-export async function issueToken(a: AuthOptions, sub: string, role: Role, now = Date.now(), ns?: string[]) {
-  const claims: TokenClaims = { sub, role, ...(ns ? { ns } : {}), iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + (a.tokenTtlSeconds ?? 3600), jti: randomId(8) };
-  const body = b64url(utf8(JSON.stringify(claims)));
-  return `${body}.${await hmac(a.secret, body)}`;
-}
-async function verifyToken(a: AuthOptions, token: string, now = Date.now()): Promise<TokenClaims | null> {
-  const [body, sig] = token.split(".");
-  if (!body || !sig || (await hmac(a.secret, body)) !== sig) return null;
-  try {
-    const j = JSON.parse(atob(body.replace(/-/g, "+").replace(/_/g, "/"))) as TokenClaims;
-    return j.exp * 1000 > now ? j : null;
-  } catch {
-    return null;
-  }
+function verifyToken(a: AuthOptions, token: string, now = Date.now()): Effect.Effect<TokenClaims | null> {
+  return Effect.gen(function* () {
+    const [body, sig] = token.split(".");
+    if (!body || !sig || (yield* hmac(a.secret, body)) !== sig) return null;
+    const j = yield* Effect.try(() => JSON.parse(atob(body.replace(/-/g, "+").replace(/_/g, "/"))) as TokenClaims).pipe(Effect.orElseSucceed(() => null));
+    return j && j.exp * 1000 > now ? j : null;
+  });
 }
 const ROLE_RANK: Record<Role, number> = { read: 0, write: 1, admin: 2 };
 
@@ -1113,34 +1194,42 @@ const ROLE_RANK: Record<Role, number> = { read: 0, write: 1, admin: 2 };
 export class Revocations {
   private cache = new Map<string, { at: number; v: number | null }>();
   constructor(
-    private readonly store: ObjectStore,
+    private readonly store: ObjectStoreShape,
     private readonly cacheMs = 5000,
   ) {}
-  private async read(key: string, now: number): Promise<number | null> {
-    const c = this.cache.get(key);
-    if (c && now - c.at < this.cacheMs) return c.v;
-    const b = await this.store.get(key);
-    const v = b ? Number((JSON.parse(fromUtf8(b)) as { notBefore?: number; exp?: number }).notBefore ?? 1) : null;
-    this.cache.set(key, { at: now, v });
-    return v;
+  private read(key: string, now: number): Effect.Effect<number | null, CatalogFailure> {
+    return Effect.gen({ self: this }, function* () {
+      const c = this.cache.get(key);
+      if (c && now - c.at < this.cacheMs) return c.v;
+      const b = yield* this.store.get(key);
+      const v = b ? Number((JSON.parse(fromUtf8(b)) as { notBefore?: number; exp?: number }).notBefore ?? 1) : null;
+      this.cache.set(key, { at: now, v });
+      return v;
+    });
   }
-  async revoked(t: TokenClaims, now: number) {
-    const nb = await this.read(`catalog/auth/revoked/client/${enc(t.sub)}`, now);
-    if (nb !== null && t.iat < nb) return true;
-    return (await this.read(`catalog/auth/revoked/token/${t.jti}`, now)) !== null;
+  revoked(t: TokenClaims, now: number) {
+    return Effect.gen({ self: this }, function* () {
+      const nb = yield* this.read(`catalog/auth/revoked/client/${enc(t.sub)}`, now);
+      if (nb !== null && t.iat < nb) return true;
+      return (yield* this.read(`catalog/auth/revoked/token/${t.jti}`, now)) !== null;
+    });
   }
-  async revokeClient(id: string, now: number) {
-    const notBefore = Math.floor(now / 1000) + 1;
-    await this.store.put(`catalog/auth/revoked/client/${enc(id)}`, utf8(JSON.stringify({ notBefore })));
-    this.cache.delete(`catalog/auth/revoked/client/${enc(id)}`);
-    return { client: id, notBefore };
+  revokeClient(id: string, now: number) {
+    return Effect.gen({ self: this }, function* () {
+      const notBefore = Math.floor(now / 1000) + 1;
+      yield* this.store.put(`catalog/auth/revoked/client/${enc(id)}`, utf8(JSON.stringify({ notBefore })));
+      this.cache.delete(`catalog/auth/revoked/client/${enc(id)}`);
+      return { client: id, notBefore };
+    });
   }
-  async revokeToken(token: string, a: AuthOptions, now: number) {
-    const t = await verifyToken(a, token, now);
-    if (!t) return { revoked: false, reason: "invalid or already expired" };
-    await this.store.put(`catalog/auth/revoked/token/${t.jti}`, utf8(JSON.stringify({ exp: t.exp })));
-    this.cache.delete(`catalog/auth/revoked/token/${t.jti}`);
-    return { revoked: true, jti: t.jti };
+  revokeToken(token: string, a: AuthOptions, now: number) {
+    return Effect.gen({ self: this }, function* () {
+      const t = yield* verifyToken(a, token, now);
+      if (!t) return { revoked: false, reason: "invalid or already expired" };
+      yield* this.store.put(`catalog/auth/revoked/token/${t.jti}`, utf8(JSON.stringify({ exp: t.exp })));
+      this.cache.delete(`catalog/auth/revoked/token/${t.jti}`);
+      return { revoked: true, jti: t.jti };
+    });
   }
 }
 
@@ -1160,162 +1249,162 @@ export interface HandlerOptions {
    */
 }
 
-export async function handleCatalogRequest(cat: IcebergCatalog, req: Request, opts: HandlerOptions = {}): Promise<Response> {
-  const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
-  const empty = () => new Response(null, { status: 204 });
-  try {
-    const u = new URL(req.url);
-    const parts = u.pathname.split("/").filter(Boolean).map(decodeURIComponent);
-    if (parts[0] !== "v1") throw notFound("NotFoundException", "not found");
-    const m = req.method;
-    // OAuth2 client-credentials token endpoint (the spec's token endpoint PyIceberg/DuckDB use).
-    if (parts[1] === "oauth" && parts[2] === "tokens" && m === "POST") {
-      if (!opts.auth) throw bad("authentication is not enabled on this catalog");
-      const form = new URLSearchParams(await req.text());
-      let id = form.get("client_id");
-      let secret = form.get("client_secret");
-      const basic = req.headers.get("authorization");
-      if ((!id || !secret) && basic?.startsWith("Basic ")) [id, secret] = atob(basic.slice(6)).split(":") as [string, string];
-      const c = id ? opts.auth.clients[id] : undefined;
-      if (form.get("grant_type") !== "client_credentials" || !c || c.secret !== secret) return json({ error: "invalid_client", error_description: "unknown client or bad secret" }, 401);
-      return json({ access_token: await issueToken(opts.auth, id!, c.role, Date.now(), c.namespaces), token_type: "bearer", expires_in: opts.auth.tokenTtlSeconds ?? 3600, issued_token_type: "urn:ietf:params:oauth:token-type:access_token" });
-    }
-    let role: Role = "admin";
-    let allowedNs: string[] | undefined;
-    let bearer = "";
-    if (opts.auth) {
-      const h = req.headers.get("authorization") ?? "";
-      bearer = h.startsWith("Bearer ") ? h.slice(7) : "";
-      const who = bearer ? await verifyToken(opts.auth, bearer) : null;
-      if (!who) throw new CatalogError(401, "NotAuthorizedException", "missing or invalid bearer token");
-      if (opts.revocations && (await opts.revocations.revoked(who, Date.now()))) throw new CatalogError(401, "NotAuthorizedException", "token revoked");
-      // Role and namespace scope come from the token; a client whose config was removed is refused.
-      if (!opts.auth.clients[who.sub]) throw new CatalogError(401, "NotAuthorizedException", "client no longer exists");
-      role = ROLE_RANK[who.role] <= ROLE_RANK[opts.auth.clients[who.sub]!.role] ? who.role : opts.auth.clients[who.sub]!.role;
-      allowedNs = who.ns;
-    }
-    const need = (r: Role) => {
-      if (ROLE_RANK[role] < ROLE_RANK[r]) throw new CatalogError(403, "ForbiddenException", `requires ${r} role`);
-    };
-    const nsAllowed = (ns: string) => {
-      if (allowedNs && !allowedNs.includes(ns)) throw new CatalogError(403, "ForbiddenException", `client is not allowed to access namespace ${ns}`);
-    };
-    const top = new Set(["config", "namespaces", "tables", "views", "transactions", "slate"]);
-    const p = top.has(parts[1] ?? "") ? parts.slice(1) : parts.slice(2); // optional {prefix}
-    const isMetrics = m === "POST" && p[4] === "metrics";
-    // Reads, query leases and self-logout are read-level; everything else mutating needs write.
-    const readLevelPost = p[0] === "slate" && (p[1] === "leases" || (p[1] === "auth" && p[2] === "revoke"));
-    if (m !== "GET" && m !== "HEAD" && !isMetrics && !readLevelPost) need("write");
-    const body = async () => (m === "GET" || m === "HEAD" || m === "DELETE" ? {} : ((await req.json().catch(() => ({}))) as Json));
-    const withVending = async (r: { "metadata-location": string | null; metadata: Json }, ns: string, table: string) => {
-      const out: Json = { ...r, metadata: cleanMetadata(r.metadata), config: {} };
-      if ((req.headers.get("x-iceberg-access-delegation") ?? "").includes("vended-credentials")) {
-        if (opts.vendUnavailable) throw new CatalogError(503, "ServiceUnavailableException", `credential vending unavailable: ${opts.vendUnavailable}`);
-        if (!opts.vend) throw new CatalogError(400, "BadRequestException", "this catalog does not vend credentials");
-        let v;
-        try {
-          v = await opts.vend.issuer.issue({ location: r.metadata.location, role, namespace: ns, table });
-        } catch (x) {
-          throw new CatalogError(503, "ServiceUnavailableException", `credential vending failed closed: ${String((x as Error)?.message ?? x)}`);
-        }
-        out.config = v.config;
-        out["storage-credentials"] = [{ prefix: r.metadata.location, config: v.config }];
-      }
-      return out;
-    };
+const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
+const empty = () => new Response(null, { status: 204 });
 
-    if (p[0] === "config") return json({ defaults: {}, overrides: opts.clientProperties ?? {}, endpoints: ENDPOINTS });
-    const nsOf = (id: Json) => (id?.namespace ?? []).join("\u001f");
-    if ((p[0] === "tables" || p[0] === "views") && p[1] === "rename" && m === "POST") {
-      const b = await body();
-      nsAllowed(nsOf(b.source));
-      nsAllowed(nsOf(b.destination));
-      return (await cat.rename(p[0] === "tables" ? "t" : "v", b), empty());
-    }
-    if (p[0] === "transactions" && p[1] === "commit" && m === "POST") {
-      const b = await body();
-      for (const c of b["table-changes"] ?? []) nsAllowed(nsOf(c.identifier));
-      return (await cat.commitTransaction(b), empty());
-    }
-    if (p[0] === "slate") {
-      const b = await body();
-      if (p[1] === "leases") {
-        // Query leases pin a snapshot against expiry (read role is enough).
-        nsAllowed(b.namespace);
-        if (m === "POST" && p.length === 2) return json(await cat.acquireQueryLease(b.namespace, b.table, b.ttlMs));
-        if (m === "POST" && p[2] === "release") return (await cat.releaseQueryLease(b.namespace, b.table, b.id), empty());
+/**
+ * Serve one Iceberg REST request. Never fails: catalog errors become their
+ * Iceberg error bodies, anything else a 500 ServiceFailureException.
+ */
+export function handleCatalogRequest(cat: IcebergCatalog, req: Request, opts: HandlerOptions = {}): Effect.Effect<Response> {
+  return Effect.gen(function* () {
+    {
+      const u = new URL(req.url);
+      const parts = u.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+      if (parts[0] !== "v1") return yield* notFound("NotFoundException", "not found");
+      const m = req.method;
+      // OAuth2 client-credentials token endpoint (the spec's token endpoint PyIceberg/DuckDB use).
+      if (parts[1] === "oauth" && parts[2] === "tokens" && m === "POST") {
+        if (!opts.auth) return yield* bad("authentication is not enabled on this catalog");
+        const form = new URLSearchParams(yield* Effect.promise(() => req.text()));
+        let id = form.get("client_id");
+        let secret = form.get("client_secret");
+        const basic = req.headers.get("authorization");
+        if ((!id || !secret) && basic?.startsWith("Basic ")) [id, secret] = atob(basic.slice(6)).split(":") as [string, string];
+        const c = id ? opts.auth.clients[id] : undefined;
+        if (form.get("grant_type") !== "client_credentials" || !c || c.secret !== secret) return json({ error: "invalid_client", error_description: "unknown client or bad secret" }, 401);
+        return json({ access_token: yield* issueToken(opts.auth, id!, c.role, Date.now(), c.namespaces), token_type: "bearer", expires_in: opts.auth.tokenTtlSeconds ?? 3600, issued_token_type: "urn:ietf:params:oauth:token-type:access_token" });
       }
-      if (p[1] === "auth" && p[2] === "revoke" && m === "POST") {
-        if (!opts.auth || !opts.revocations) throw bad("authentication is not enabled on this catalog");
-        if (b.client) {
-          need("admin");
-          return json(await opts.revocations.revokeClient(String(b.client), Date.now()));
+      let role: Role = "admin";
+      let allowedNs: string[] | undefined;
+      let bearer = "";
+      if (opts.auth) {
+        const h = req.headers.get("authorization") ?? "";
+        bearer = h.startsWith("Bearer ") ? h.slice(7) : "";
+        const who = bearer ? yield* verifyToken(opts.auth, bearer) : null;
+        if (!who) return yield* cerr(401, "NotAuthorizedException", "missing or invalid bearer token");
+        if (opts.revocations && (yield* opts.revocations.revoked(who, Date.now()))) return yield* cerr(401, "NotAuthorizedException", "token revoked");
+        // Role and namespace scope come from the token; a client whose config was removed is refused.
+        if (!opts.auth.clients[who.sub]) return yield* cerr(401, "NotAuthorizedException", "client no longer exists");
+        role = ROLE_RANK[who.role] <= ROLE_RANK[opts.auth.clients[who.sub]!.role] ? who.role : opts.auth.clients[who.sub]!.role;
+        allowedNs = who.ns;
+      }
+      const need = (r: Role) => (ROLE_RANK[role] < ROLE_RANK[r] ? Effect.fail(cerr(403, "ForbiddenException", `requires ${r} role`)) : Effect.void);
+      const nsAllowed = (ns: string) => (allowedNs && !allowedNs.includes(ns) ? Effect.fail(cerr(403, "ForbiddenException", `client is not allowed to access namespace ${ns}`)) : Effect.void);
+      const top = new Set(["config", "namespaces", "tables", "views", "transactions", "slate"]);
+      const p = top.has(parts[1] ?? "") ? parts.slice(1) : parts.slice(2); // optional {prefix}
+      const isMetrics = m === "POST" && p[4] === "metrics";
+      // Reads, query leases and self-logout are read-level; everything else mutating needs write.
+      const readLevelPost = p[0] === "slate" && (p[1] === "leases" || (p[1] === "auth" && p[2] === "revoke"));
+      if (m !== "GET" && m !== "HEAD" && !isMetrics && !readLevelPost) yield* need("write");
+      const body = (): Effect.Effect<Json> => (m === "GET" || m === "HEAD" || m === "DELETE" ? Effect.succeed({}) : Effect.promise(() => req.json().catch(() => ({}))));
+      const withVending = (r: { "metadata-location": string | null; metadata: Json }, ns: string, table: string) => Effect.gen(function* () {
+        const out: Json = { ...r, metadata: cleanMetadata(r.metadata), config: {} };
+        if ((req.headers.get("x-iceberg-access-delegation") ?? "").includes("vended-credentials")) {
+          if (opts.vendUnavailable) return yield* cerr(503, "ServiceUnavailableException", `credential vending unavailable: ${opts.vendUnavailable}`);
+          if (!opts.vend) return yield* cerr(400, "BadRequestException", "this catalog does not vend credentials");
+          const v = yield* opts.vend.issuer.issue({ location: r.metadata.location, role, namespace: ns, table }).pipe(
+            Effect.mapError((x) => cerr(503, "ServiceUnavailableException", `credential vending failed closed: ${x.message}`)),
+          );
+          out.config = v.config;
+          out["storage-credentials"] = [{ prefix: r.metadata.location, config: v.config }];
         }
-        // Any client may revoke its own current token (logout); admins may revoke any token.
-        const target = b.token ? String(b.token) : bearer;
-        if (target !== bearer) need("admin");
-        return json(await opts.revocations.revokeToken(target, opts.auth, Date.now()));
+        return out;
+      });
+
+      if (p[0] === "config") return json({ defaults: {}, overrides: opts.clientProperties ?? {}, endpoints: ENDPOINTS });
+      const nsOf = (id: Json) => (id?.namespace ?? []).join("\u001f");
+      if ((p[0] === "tables" || p[0] === "views") && p[1] === "rename" && m === "POST") {
+        const b = yield* body();
+        yield* nsAllowed(nsOf(b.source));
+        yield* nsAllowed(nsOf(b.destination));
+        return (yield* cat.rename(p[0] === "tables" ? "t" : "v", b), empty());
       }
-      if (p[1] === "maintenance" && m === "POST") {
-        need("admin");
-        nsAllowed(b.namespace);
-        const op = b.op ?? "orphan-metadata";
-        if (op === "orphan-metadata") return json(await cat.sweepOrphanMetadata(b.namespace, b.table, b.graceMs));
-        if (op === "expire-snapshots") return json(await cat.expireSnapshots(b.namespace, b.table, { maxSnapshotAgeMs: b.maxSnapshotAgeMs, minSnapshotsToKeep: b.minSnapshotsToKeep }));
-        if (op === "remove-files") return json(await cat.removeUnreachableFiles(b.namespace, b.table, b.graceMs));
-        if (op === "reclaim-pointers") return json(await cat.reclaimPointers(b.kind === "v" ? "v" : "t", b.namespace, b.table));
-        throw bad(`unknown maintenance op ${op}`);
+      if (p[0] === "transactions" && p[1] === "commit" && m === "POST") {
+        const b = yield* body();
+        for (const c of b["table-changes"] ?? []) yield* nsAllowed(nsOf(c.identifier));
+        return (yield* cat.commitTransaction(b), empty());
       }
-      throw notFound("NotFoundException", "unsupported slate endpoint");
-    }
-    if (p[0] !== "namespaces") throw notFound("NotFoundException", "unsupported endpoint");
-    if (p.length === 1 && m === "POST") {
-      const b = await body();
-      nsAllowed(nsOf(b));
-      return json(await cat.createNamespace(nsOf(b), b.properties));
-    }
-    if (p.length === 1 && m === "GET" && allowedNs) return json({ namespaces: (await cat.listNamespaces()).filter((x) => allowedNs!.includes(x.join("\u001f"))) });
-    if (p[1] !== undefined) nsAllowed(p[1]);
-    if (p.length === 1) {
-      if (m === "GET") return json({ namespaces: await cat.listNamespaces() });
-      if (m === "POST") {
-        const b = await body();
-        return json(await cat.createNamespace((b.namespace ?? []).join("\u001f"), b.properties));
+      if (p[0] === "slate") {
+        const b = yield* body();
+        if (p[1] === "leases") {
+          // Query leases pin a snapshot against expiry (read role is enough).
+          yield* nsAllowed(b.namespace);
+          if (m === "POST" && p.length === 2) return json(yield* cat.acquireQueryLease(b.namespace, b.table, b.ttlMs));
+          if (m === "POST" && p[2] === "release") return (yield* cat.releaseQueryLease(b.namespace, b.table, b.id), empty());
+        }
+        if (p[1] === "auth" && p[2] === "revoke" && m === "POST") {
+          if (!opts.auth || !opts.revocations) return yield* bad("authentication is not enabled on this catalog");
+          if (b.client) {
+            yield* need("admin");
+            return json(yield* opts.revocations.revokeClient(String(b.client), Date.now()));
+          }
+          // Any client may revoke its own current token (logout); admins may revoke any token.
+          const target = b.token ? String(b.token) : bearer;
+          if (target !== bearer) yield* need("admin");
+          return json(yield* opts.revocations.revokeToken(target, opts.auth, Date.now()));
+        }
+        if (p[1] === "maintenance" && m === "POST") {
+          yield* need("admin");
+          yield* nsAllowed(b.namespace);
+          const op = b.op ?? "orphan-metadata";
+          if (op === "orphan-metadata") return json(yield* cat.sweepOrphanMetadata(b.namespace, b.table, b.graceMs));
+          if (op === "expire-snapshots") return json(yield* cat.expireSnapshots(b.namespace, b.table, { maxSnapshotAgeMs: b.maxSnapshotAgeMs, minSnapshotsToKeep: b.minSnapshotsToKeep }));
+          if (op === "remove-files") return json(yield* cat.removeUnreachableFiles(b.namespace, b.table, b.graceMs));
+          if (op === "reclaim-pointers") return json(yield* cat.reclaimPointers(b.kind === "v" ? "v" : "t", b.namespace, b.table));
+          return yield* bad(`unknown maintenance op ${op}`);
+        }
+        return yield* notFound("NotFoundException", "unsupported slate endpoint");
       }
-    }
-    const ns = p[1] ?? "";
-    if (p.length === 2) {
-      if (m === "GET") return json({ namespace: [ns], properties: await cat.loadNamespace(ns) });
-      if (m === "HEAD") return (await cat.loadNamespace(ns), empty());
-      if (m === "DELETE") return (await cat.dropNamespace(ns), empty());
-    }
-    if (p[2] === "properties" && m === "POST") {
-      const b = await body();
-      return json(await cat.updateNamespaceProperties(ns, b.removals, b.updates));
-    }
-    if (p[2] === "register" && m === "POST") {
-      const b = await body();
-      return json(await withVending(await cat.registerTable(ns, b), ns, b.name));
-    }
-    if (p[2] === "tables" || p[2] === "views") {
-      const k: Kind = p[2] === "tables" ? "t" : "v";
-      if (p.length === 3 && m === "GET") return json({ identifiers: await cat.list(k, ns) });
-      if (p.length === 3 && m === "POST") {
-        const b = await body();
-        return json(await withVending(k === "t" ? await cat.createTable(ns, b) : await cat.createView(ns, b), ns, b.name));
+      if (p[0] !== "namespaces") return yield* notFound("NotFoundException", "unsupported endpoint");
+      if (p.length === 1 && m === "POST") {
+        const b = yield* body();
+        yield* nsAllowed(nsOf(b));
+        return json(yield* cat.createNamespace(nsOf(b), b.properties));
       }
-      const name = p[3]!;
-      if (m === "GET") return json(await withVending(await cat.load(k, ns, name), ns, name));
-      if (m === "HEAD") return (await cat.load(k, ns, name), empty());
-      if (m === "DELETE") return (await cat.drop(k, ns, name), empty());
-      if (m === "POST" && p.length === 4) return json(await withVending(await cat.commit(k, ns, name, await body()), ns, name));
-      if (isMetrics) return empty();
+      if (p.length === 1 && m === "GET" && allowedNs) return json({ namespaces: (yield* cat.listNamespaces()).filter((x) => allowedNs!.includes(x.join("\u001f"))) });
+      if (p[1] !== undefined) yield* nsAllowed(p[1]);
+      if (p.length === 1) {
+        if (m === "GET") return json({ namespaces: yield* cat.listNamespaces() });
+        if (m === "POST") {
+          const b = yield* body();
+          return json(yield* cat.createNamespace((b.namespace ?? []).join("\u001f"), b.properties));
+        }
+      }
+      const ns = p[1] ?? "";
+      if (p.length === 2) {
+        if (m === "GET") return json({ namespace: [ns], properties: yield* cat.loadNamespace(ns) });
+        if (m === "HEAD") return (yield* cat.loadNamespace(ns), empty());
+        if (m === "DELETE") return (yield* cat.dropNamespace(ns), empty());
+      }
+      if (p[2] === "properties" && m === "POST") {
+        const b = yield* body();
+        return json(yield* cat.updateNamespaceProperties(ns, b.removals, b.updates));
+      }
+      if (p[2] === "register" && m === "POST") {
+        const b = yield* body();
+        return json(yield* withVending(yield* cat.registerTable(ns, b), ns, b.name));
+      }
+      if (p[2] === "tables" || p[2] === "views") {
+        const k: Kind = p[2] === "tables" ? "t" : "v";
+        if (p.length === 3 && m === "GET") return json({ identifiers: yield* cat.list(k, ns) });
+        if (p.length === 3 && m === "POST") {
+          const b = yield* body();
+          return json(yield* withVending(yield* (k === "t" ? cat.createTable(ns, b) : cat.createView(ns, b)), ns, b.name));
+        }
+        const name = p[3]!;
+        if (m === "GET") return json(yield* withVending(yield* cat.load(k, ns, name), ns, name));
+        if (m === "HEAD") return (yield* cat.load(k, ns, name), empty());
+        if (m === "DELETE") return (yield* cat.drop(k, ns, name), empty());
+        if (m === "POST" && p.length === 4) return json(yield* withVending(yield* cat.commit(k, ns, name, yield* body()), ns, name));
+        if (isMetrics) return empty();
+      }
+      return yield* notFound("NotFoundException", `unsupported ${m} ${u.pathname}`);
     }
-    throw notFound("NotFoundException", `unsupported ${m} ${u.pathname}`);
-  } catch (x) {
-    if (x instanceof CatalogError) return json(x.toJSON(), x.status);
-    return json({ error: { message: String((x as Error)?.stack ?? x), type: "ServiceFailureException", code: 500 } }, 500);
-  }
+  }).pipe(
+    Effect.catch((x: CatalogFailure | VendingError) => Effect.succeed(x._tag === "CatalogError" ? json(x.body(), x.status) : json({ error: { message: `${x._tag}: ${x.message}`, type: "ServiceFailureException", code: 500 } }, 500))),
+    Effect.catchDefect((d) => Effect.succeed(json({ error: { message: String((d as Error)?.stack ?? d), type: "ServiceFailureException", code: 500 } }, 500))),
+  );
 }
 
 const ENDPOINTS = [
