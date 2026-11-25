@@ -63,6 +63,17 @@ export default Alchemy.Stack(
     const queue = yield* CompactionQueue;
     const worker = yield* Api;
     yield* Cloudflare.Queues.Consumer("AnalyticsCompactionConsumer", { queueId: queue.queueId, scriptName: worker.workerName, settings: { batchSize: 4, maxRetries: 5, maxWaitTimeMs: 50 } });
-    return { url: worker.url.as<string>(), instance };
+    // The self-serve insights (BI) app, when a team and its tokens are configured: Foldkit
+    // client build + a Worker forwarding /api to this stack's insights API (tokens stay server side).
+    if (!process.env.BI_TEAM) return { url: worker.url.as<string>(), instance };
+    const bi = yield* Cloudflare.Website.Foldkit("InsightsWeb", {
+      name: `slate-insights-${instance}`,
+      rootDir: "../insights-web",
+      main: "src/worker.ts",
+      env: { ANALYTICS: worker, BI_TEAM: process.env.BI_TEAM, BI_READ_TOKEN: process.env.BI_READ_TOKEN ?? "", BI_WRITE_TOKEN: process.env.BI_WRITE_TOKEN ?? "" },
+      assets: { runWorkerFirst: ["/api/*"], notFoundHandling: "single-page-application" },
+      dev: { port: Number(process.env.BI_PORT ?? port + 2) },
+    });
+    return { url: worker.url.as<string>(), bi: bi.url.as<string>(), instance };
   }),
 );

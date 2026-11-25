@@ -29,8 +29,10 @@ import { type CatalogEnv, IcebergCatalogDO, routeCatalog } from "@slate/lake-ice
 import { handleS3Gateway, type LakeComputeContainer } from "@slate/lake-iceberg/compute/container";
 import { shardFor, utf8 } from "@slate/lsm-r2-db";
 import { authenticate, bodyJson, createSlateHandler, type Env as EngineEnv, json, requireRole, respond, type RouteLayer, ShardOwner, shardClient, WorkerContext, WorkerEnv } from "@slate/lsm-r2-db/cloudflare";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { HttpRouter, HttpServerRequest } from "effect/http";
+import { biDomain, discover, runInsight, savedStore } from "./insights/run.ts";
+import { Insight, InsightResult, SavedInsight } from "./insights/spec.ts";
 import { ExportCoordinator } from "./coordinator.ts";
 import { FreshQuery } from "./fresh-query.ts";
 import { appliedThrough, checkDistinctId, IDENTITY_CURSOR, IdentityError, idfKey, latestPairOp, overridesPrefix, pairFactKey, parkedPrefix, personOf, precheckLink } from "./identity.ts";
@@ -125,6 +127,99 @@ const identityWatermark = (env: AnalyticsEnv, team: number) =>
 
 const analyticsEnv = WorkerEnv.pipe(Effect.map((e) => e as AnalyticsEnv));
 
+/** Fresh queries for one team: Iceberg ∪ DB tail, identity-merged `person_id`, SQL on lake-compute. */
+const teamQuery = (env: AnalyticsEnv, team: number, receipts: { shard: number; seq: number }[] = []) =>
+  Effect.gen(function* () {
+    const h = yield* lakeHandles(env);
+    const identity = {
+      overrides: (t: number) =>
+        Effect.gen(function* () {
+          const store = shardIdentityStore(env, identityShard(env, t));
+          const rows = (yield* store.scan(overridesPrefix(t))).map((x) => ({ distinct_id: x.key.slice(overridesPrefix(t).length), person_id: `person:${x.value}` }));
+          return { rows, watermark: (yield* identityWatermark(env, t)).watermark };
+        }),
+    };
+    const fq = new FreshQuery({ tail: shardTailPort(env), catalog: h.catalog, appender: h.appender, store: h.store, keyFor: h.keyFor, compute: yield* computeFor(env), identity, shardOf: (t) => shardFor(utf8(`ev:${t}/`), shards(env)) });
+    return (sql: string, setup: string[] = []) => fq.team(team, sql, receipts, setup);
+  });
+
+/**
+ * The self-serve insights API (the BI app's backend):
+ *   POST   /analytics/v1/insights/run           {team, insight}           (read)   → result
+ *   GET    /analytics/v1/insights/schema?team=                            (read)   → events + property keys
+ *   GET    /analytics/v1/insights/saved?team=                             (read)   → {insights, dashboards}
+ *   PUT    /analytics/v1/insights/saved/<id>    {team, name, insight}     (write)
+ *   DELETE /analytics/v1/insights/saved/<id>?team=                        (write)  (also removed from dashboards)
+ *   PUT    /analytics/v1/dashboards/<id>        {team, name, insightIds}  (write)
+ *   DELETE /analytics/v1/dashboards/<id>?team=                            (write)
+ */
+const OBJECT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const insightRoutes = (env: AnalyticsEnv, method: string, rest: string[], u: URL) =>
+  Effect.gen(function* () {
+    const [kind, sub, id] = rest;
+    const teamOf = (v: unknown) => (Number.isSafeInteger(Number(v)) && Number(v) > 0 ? Number(v) : null);
+    if (kind === "insights" && sub === "run" && method === "POST") {
+      yield* requireRole("read");
+      if (!computeConfigured(env)) return json({ error: "Unavailable", message: "lake-compute is not configured" }, 503);
+      const b = yield* bodyJson<{ team: number; insight: unknown }>();
+      const team = teamOf(b.team);
+      const insight = Schema.decodeUnknownOption(Insight)(b.insight);
+      if (team === null || insight._tag === "None") return invalid(`team and a valid insight are required${insight._tag === "None" ? "" : ""}`);
+      const query = yield* teamQuery(env, team);
+      return yield* runInsight(insight.value, query).pipe(
+        Effect.map((r) => json(Schema.encodeSync(InsightResult)(r))),
+        Effect.catchTag("InsightError", (e) => Effect.succeed(invalid(e.message))),
+      );
+    }
+    const team = teamOf(u.searchParams.get("team"));
+    if (kind === "insights" && sub === "schema" && method === "GET") {
+      yield* requireRole("read");
+      if (team === null) return invalid("team required");
+      if (!computeConfigured(env)) return json({ error: "Unavailable", message: "lake-compute is not configured" }, 503);
+      return json(yield* discover(yield* teamQuery(env, team)));
+    }
+    const saved = (t: number) => savedStore(shardClient(env, shardFor(utf8(`${biDomain(t)}/x`), shards(env))), t);
+    if (kind === "insights" && sub === "saved" && method === "GET") {
+      yield* requireRole("read");
+      if (team === null) return invalid("team required");
+      const s = saved(team);
+      return json({ insights: (yield* s.insights).map((x) => Schema.encodeSync(SavedInsight)(x)), dashboards: yield* s.dashboards });
+    }
+    if (kind === "insights" && sub === "saved" && id && OBJECT_ID.test(id) && method === "PUT") {
+      yield* requireRole("write");
+      const b = yield* bodyJson<{ team: number; name: string; insight: unknown }>();
+      const t = teamOf(b.team);
+      const insight = Schema.decodeUnknownOption(Insight)(b.insight);
+      if (t === null || insight._tag === "None" || typeof b.name !== "string" || !b.name.trim() || b.name.length > 120) return invalid("team, name and a valid insight are required");
+      const s: SavedInsight = { id, name: b.name.trim(), insight: insight.value, updatedAt: Date.now() };
+      yield* saved(t).putInsight(s);
+      return json(Schema.encodeSync(SavedInsight)(s));
+    }
+    if (kind === "insights" && sub === "saved" && id && OBJECT_ID.test(id) && method === "DELETE") {
+      yield* requireRole("write");
+      if (team === null) return invalid("team required");
+      yield* saved(team).deleteInsight(id);
+      return json({ deleted: id });
+    }
+    if (kind === "dashboards" && sub && OBJECT_ID.test(sub) && method === "PUT") {
+      yield* requireRole("write");
+      const b = yield* bodyJson<{ team: number; name: string; insightIds: unknown }>();
+      const t = teamOf(b.team);
+      const ids = Array.isArray(b.insightIds) && b.insightIds.length <= 50 && b.insightIds.every((x) => typeof x === "string" && OBJECT_ID.test(x)) ? (b.insightIds as string[]) : null;
+      if (t === null || ids === null || typeof b.name !== "string" || !b.name.trim() || b.name.length > 120) return invalid("team, name and insightIds are required");
+      const d = { id: sub, name: b.name.trim(), insightIds: ids, updatedAt: Date.now() };
+      yield* saved(t).putDashboard(d);
+      return json(d);
+    }
+    if (kind === "dashboards" && sub && OBJECT_ID.test(sub) && method === "DELETE") {
+      yield* requireRole("write");
+      if (team === null) return invalid("team required");
+      yield* saved(team).deleteDashboard(sub);
+      return json({ deleted: sub });
+    }
+    return json({ error: "NotFound" }, 404);
+  });
+
 /** /analytics/v1/* */
 const analytics = Effect.gen(function* () {
   const env = yield* analyticsEnv;
@@ -213,20 +308,11 @@ const analytics = Effect.gen(function* () {
     if (!computeConfigured(env)) return json({ error: "Unavailable", message: "lake-compute is not configured" }, 503);
     const b = yield* bodyJson<{ team: number; sql: string; setup?: string[]; receipts?: { shard: number; seq: number }[] }>();
     if (!Number.isSafeInteger(b.team) || typeof b.sql !== "string") return invalid("team and sql required");
-    const h = yield* lakeHandles(env);
-    const identity = {
-      overrides: (team: number) =>
-        Effect.gen(function* () {
-          const store = shardIdentityStore(env, identityShard(env, team));
-          const rows = (yield* store.scan(overridesPrefix(team))).map((x) => ({ distinct_id: x.key.slice(overridesPrefix(team).length), person_id: `person:${x.value}` }));
-          return { rows, watermark: (yield* identityWatermark(env, team)).watermark };
-        }),
-    };
-    const fq = new FreshQuery({ tail: shardTailPort(env), catalog: h.catalog, appender: h.appender, store: h.store, keyFor: h.keyFor, compute: yield* computeFor(env), identity, shardOf: (t) => shardFor(utf8(`ev:${t}/`), shards(env)) });
     const t0 = Date.now();
-    const r = yield* fq.team(b.team, b.sql, b.receipts ?? [], b.setup ?? []);
+    const r = yield* (yield* teamQuery(env, b.team, b.receipts ?? []))(b.sql, b.setup ?? []);
     return json({ ...r, ms: Date.now() - t0 });
   }
+  if (op === "insights" || op === "dashboards") return yield* insightRoutes(env, req.method, parts.slice(2), u);
   if (m === "POST" && op === "compact") {
     yield* requireRole("admin");
     if (!computeConfigured(env)) return json({ error: "Unavailable", message: "lake-compute is not configured" }, 503);

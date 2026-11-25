@@ -1,0 +1,15 @@
+@import "tailwindcss";
+@import "@slate/foldkit-viz/viz.css";
+@source "../../../packages/foldkit-viz/src";
+
+:root {
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+select, input {
+  background: var(--surface-1);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 14px;
+}

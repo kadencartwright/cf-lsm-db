@@ -1,88 +1,9 @@
 @import "tailwindcss";
+/* Chart tokens and chart chrome come from the shared Foldkit chart package. */
+@import "@slate/foldkit-viz/viz.css";
+@source "../../../packages/foldkit-viz/src";
 
 /* Storefront chrome */
 :root {
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-}
-
-/* Chart tokens (validated single-series blue; dark steps chosen for the dark surface, not flipped). */
-.viz-root {
-  color-scheme: light;
-  --surface-1: #fcfcfb;
-  --page: #f9f9f7;
-  --text-primary: #0b0b0b;
-  --text-secondary: #52514e;
-  --text-muted: #898781;
-  --grid: #e1e0d9;
-  --axis: #c3c2b7;
-  --series-1: #2a78d6;
-  --series-1-wash: rgba(42, 120, 214, 0.1);
-  --meter-track: #cde2fb;
-  --border: rgba(11, 11, 11, 0.1);
-}
-@media (prefers-color-scheme: dark) {
-  :root:where(:not([data-theme="light"])) .viz-root {
-    color-scheme: dark;
-    --surface-1: #1a1a19;
-    --page: #0d0d0d;
-    --text-primary: #f0efec;
-    --text-secondary: #c3c2b7;
-    --text-muted: #898781;
-    --grid: #2c2c2a;
-    --axis: #383835;
-    --series-1: #3987e5;
-    --series-1-wash: rgba(57, 135, 229, 0.1);
-    --meter-track: #184f95;
-    --border: rgba(255, 255, 255, 0.1);
-  }
-}
-:root[data-theme="dark"] .viz-root {
-  color-scheme: dark;
-  --surface-1: #1a1a19;
-  --page: #0d0d0d;
-  --text-primary: #f0efec;
-  --text-secondary: #c3c2b7;
-  --text-muted: #898781;
-  --grid: #2c2c2a;
-  --axis: #383835;
-  --series-1: #3987e5;
-  --series-1-wash: rgba(57, 135, 229, 0.1);
-  --meter-track: #184f95;
-  --border: rgba(255, 255, 255, 0.1);
-}
-.viz-root {
-  background: var(--page);
-  color: var(--text-primary);
-}
-.viz-card {
-  background: var(--surface-1);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-}
-.viz-secondary {
-  color: var(--text-secondary);
-}
-.viz-muted {
-  color: var(--text-muted);
-}
-.viz-tabular {
-  font-variant-numeric: tabular-nums;
-}
-/* Hit targets: invisible, focusable, larger than the marks. */
-.viz-hit {
-  fill: transparent;
-  outline: none;
-  cursor: crosshair;
-}
-.viz-hit:focus-visible {
-  stroke: var(--text-secondary);
-  stroke-width: 1px;
-}
-.viz-bar:hover,
-.viz-bar[data-hovered="true"] {
-  filter: brightness(1.12);
-}
-.viz-refetching {
-  opacity: 0.55;
-  transition: opacity 120ms;
 }

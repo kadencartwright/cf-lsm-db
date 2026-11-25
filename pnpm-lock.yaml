@@ -42,6 +42,43 @@ importers:
         specifier: 5.1.2
         version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.6.6)(happy-dom@20.14.5)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
 
+  apps/insights-web:
+    dependencies:
+      '@effect/platform-browser':
+        specifier: 4.1.4
+        version: 4.1.4(effect@4.1.4)
+      '@slate/foldkit-viz':
+        specifier: workspace:*
+        version: link:../../packages/foldkit-viz
+      '@slate/product-analytics-poc':
+        specifier: workspace:*
+        version: link:../product-analytics-poc
+      effect:
+        specifier: 4.1.4
+        version: 4.1.4
+      foldkit:
+        specifier: 0.171.0
+        version: 0.171.0(@effect/platform-browser@4.1.4(effect@4.1.4))(effect@4.1.4)
+    devDependencies:
+      '@foldkit/vite-plugin':
+        specifier: 0.29.1
+        version: 0.29.1(effect@4.1.4)(foldkit@0.171.0(@effect/platform-browser@4.1.4(effect@4.1.4))(effect@4.1.4))(redis@6.4.0(@opentelemetry/api@1.10.0))(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+      '@tailwindcss/vite':
+        specifier: 4.3.5
+        version: 4.3.5(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+      happy-dom:
+        specifier: 20.14.5
+        version: 20.14.5
+      tailwindcss:
+        specifier: 4.3.5
+        version: 4.3.5
+      vite:
+        specifier: 8.3.8
+        version: 8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.6.6)(happy-dom@20.14.5)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
   apps/product-analytics-poc:
     dependencies:
       '@slate/lake-iceberg':
@@ -94,6 +131,9 @@ importers:
       '@foldkit/ui':
         specifier: 0.171.0
         version: 0.171.0(effect@4.1.4)(foldkit@0.171.0(@effect/platform-browser@4.1.4(effect@4.1.4))(effect@4.1.4))
+      '@slate/foldkit-viz':
+        specifier: workspace:*
+        version: link:../../packages/foldkit-viz
       '@slate/shop':
         specifier: workspace:*
         version: link:../shop
@@ -163,6 +203,15 @@ importers:
       alchemy:
         specifier: 2.0.0-beta.87
         version: 2.0.0-beta.87(@effect/platform-node@4.1.4(effect@4.1.4)(redis@6.4.0(@opentelemetry/api@1.10.0)))(effect@4.1.4)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))(ws@8.23.0)
+
+  packages/foldkit-viz:
+    dependencies:
+      effect:
+        specifier: 4.1.4
+        version: 4.1.4
+      foldkit:
+        specifier: 0.171.0
+        version: 0.171.0(@effect/platform-browser@4.1.4(effect@4.1.4))(effect@4.1.4)
 
   packages/lake-iceberg:
     dependencies:

@@ -297,3 +297,113 @@ export const meterList = <M>(rows: readonly MeterRow[], h: HtmlBuilder<M>): Html
     ),
   );
 };
+
+// ---------------- multi-series line (breakdowns, several series) ----------------
+
+export interface LineSeries {
+  label: string;
+  values: readonly number[];
+  /** Folded tail: drawn in the de-emphasis gray, listed last. */
+  other?: boolean;
+}
+
+/** Categorical color for the i-th series (fixed order, never cycled: callers fold past 8 into "Other"). */
+export const seriesColor = (i: number, other = false) => (other ? "var(--series-other)" : `var(--series-${(i % 8) + 1})`);
+
+/** The legend: always present for ≥ 2 series; line keys mirror the marks. */
+export const legend = <M>(items: readonly { label: string; color: string; mark?: "line" | "rect" }[], h: HtmlBuilder<M>): Html =>
+  h.ul(
+    [h.Class("flex flex-wrap gap-x-4 gap-y-1 text-xs mb-2"), h.AriaLabel("Legend")],
+    items.map((it) =>
+      h.li(
+        [h.Class("flex items-center gap-1.5 viz-secondary")],
+        [h.span([h.AriaHidden(true), h.Style(it.mark === "rect" ? { width: "10px", height: "10px", "border-radius": "2px", background: it.color } : { width: "14px", height: "2px", "border-radius": "1px", background: it.color })], []), h.span([], [it.label])],
+      ),
+    ),
+  );
+
+/**
+ * Several series over shared buckets: 2px lines in categorical order, a legend,
+ * end labels only when ≤ 4 series (and never overlapping: skipped when two ends
+ * are closer than a label's height), and a crosshair tooltip listing every
+ * series at the hovered bucket.
+ */
+export const multiLineChart = <M>(chart: string, buckets: readonly string[], series: readonly LineSeries[], fmt: (n: number) => string, hv: Hovering<M>, h: HtmlBuilder<M>, bucketLabel: (iso: string) => string = (iso) => shortDay(iso.slice(0, 10))): Html => {
+  if (!buckets.length || !series.length) return empty(h);
+  const ticks = niceTicks(Math.max(...series.flatMap((s) => s.values)));
+  const top = ticks[ticks.length - 1]!;
+  const n = buckets.length;
+  const xOf = (i: number) => PAD.l + (n === 1 ? plotW / 2 : (i / (n - 1)) * plotW);
+  const yOf = (v: number) => PAD.t + plotH - (v / top) * plotH;
+  const hi = hoveredIndex(hv, chart);
+  const colorOf = (i: number) => seriesColor(i, series[i]!.other);
+  const ends = series.map((s, i) => ({ i, y: yOf(s.values[n - 1] ?? 0) })).sort((a, b) => a.y - b.y);
+  const labeled = new Set<number>();
+  if (series.length <= 4) for (const [k, e] of ends.entries()) if (k === 0 || e.y - ends[k - 1]!.y >= 13) labeled.add(e.i);
+  const band = n === 1 ? plotW : plotW / (n - 1);
+  const days = buckets.map((b) => b.slice(0, 10));
+  return h.div(
+    [],
+    [
+      series.length > 1 ? legend(series.map((s, i) => ({ label: s.label, color: colorOf(i) })), h) : h.div([], []),
+      h.div(
+        [h.Class("relative")],
+        [
+          h.svg(
+            [h.ViewBox(`0 0 ${W} ${H}`), h.Class("w-full h-auto block"), h.Role("img"), h.AriaLabel(`${chart}: ${series.length} series over ${n} buckets`)],
+            [
+              ...yAxis(ticks, top, fmt, h),
+              ...series.map((s, i) =>
+                h.polyline([...attr(h, { points: s.values.map((v, j) => `${xOf(j).toFixed(1)},${yOf(v).toFixed(1)}`).join(" "), fill: "none", stroke: colorOf(i), "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" })], []),
+              ),
+              ...(hi >= 0
+                ? [
+                    h.line([...attr(h, { x1: xOf(hi), x2: xOf(hi), y1: PAD.t, y2: PAD.t + plotH, stroke: "var(--text-muted)", "stroke-width": 1 })], []),
+                    ...series.map((s, i) => h.circle([...attr(h, { cx: xOf(hi), cy: yOf(s.values[hi] ?? 0), r: 4, fill: colorOf(i), stroke: "var(--surface-1)", "stroke-width": 2 })], [])),
+                  ]
+                : []),
+              ...series.flatMap((s, i) =>
+                labeled.has(i)
+                  ? [h.text([...attr(h, { x: xOf(n - 1) + 8, y: yOf(s.values[n - 1] ?? 0) + 4, "font-size": 12, "font-weight": 600, fill: "var(--text-primary)" }), h.Class("viz-tabular")], [fmt(s.values[n - 1] ?? 0)])]
+                  : [],
+              ),
+              ...xLabels(days, xOf, h),
+              ...buckets.map((b, i) =>
+                h.rect(
+                  [
+                    ...attr(h, { x: Math.max(PAD.l, xOf(i) - band / 2), y: PAD.t, width: Math.min(band, W - PAD.r - Math.max(PAD.l, xOf(i) - band / 2)), height: plotH }),
+                    h.Class("viz-hit"),
+                    h.Tabindex(0),
+                    h.AriaLabel(`${bucketLabel(b)}: ${series.map((s) => `${s.label} ${fmt(s.values[i] ?? 0)}`).join(", ")}`),
+                    h.OnMouseEnter(hv.onHover(chart, i)),
+                    h.OnFocus(hv.onHover(chart, i)),
+                    h.OnMouseLeave(hv.onLeave),
+                    h.OnBlur(hv.onLeave),
+                  ],
+                  [],
+                ),
+              ),
+            ],
+          ),
+          ...(hi >= 0
+            ? [
+                // One tooltip, every series: values lead, labels follow, line keys (no boxes).
+                h.div(
+                  [h.Class("absolute top-0 pointer-events-none viz-card px-2 py-1 text-xs shadow-sm"), h.Style({ left: `${Math.min(70, Math.max(0, (xOf(hi) / W) * 100 - 6))}%`, "white-space": "nowrap" }), h.Role("status")],
+                  [
+                    h.div([h.Class("viz-secondary mb-0.5")], [bucketLabel(buckets[hi]!)]),
+                    ...series.map((s, i) =>
+                      h.div(
+                        [h.Class("flex items-center gap-1.5")],
+                        [h.span([h.AriaHidden(true), h.Style({ width: "10px", height: "2px", background: colorOf(i) })], []), h.span([h.Class("font-semibold viz-tabular")], [fmt(s.values[hi] ?? 0)]), h.span([h.Class("viz-secondary")], [s.label])],
+                      ),
+                    ),
+                  ],
+                ),
+              ]
+            : []),
+        ],
+      ),
+    ],
+  );
+};

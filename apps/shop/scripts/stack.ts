@@ -18,11 +18,16 @@ export interface AnalyticsStack {
   team: number;
   writeToken: string;
   readToken: string;
+  /** The self-serve insights (BI) app for the same team. */
+  biUrl: string;
 }
 
 /** The analytics stack + its lake-compute container (removed when the scope closes). */
-export const analyticsStack = (o: { instance: string; compute?: boolean; port?: number }) =>
+export const analyticsStack = (o: { instance: string; compute?: boolean; port?: number; biPort?: number }) =>
   Effect.gen(function* () {
+    const biPort = o.biPort ?? (yield* freePort);
+    const biRead = token("bi-r");
+    const biWrite = token("bi-w");
     const compute = o.compute ?? true;
     const computePort = yield* freePort;
     const gatewayKey = token("gw");
@@ -40,9 +45,13 @@ export const analyticsStack = (o: { instance: string; compute?: boolean; port?: 
         EXPORT_IDLE_MS: "1000",
         EXPORT_TUNING: JSON.stringify({ maxSeqs: 2000 }),
         IDENTITY_IDLE_MS: "500",
+        BI_TEAM: "1",
+        BI_READ_TOKEN: biRead,
+        BI_WRITE_TOKEN: biWrite,
+        BI_PORT: String(biPort),
         ...(compute ? { LAKE_COMPUTE_URL: `http://127.0.0.1:${computePort}`, LAKE_COMPUTE_TOKEN: computeToken, LAKE_GATEWAY_KEY: gatewayKey, COMPACT_INTERVAL_MS: "600000" } : {}),
       },
-      tokens: { "shop-writer": { token: writeToken, role: "write" }, "shop-reader": { token: readToken, role: "read" } },
+      tokens: { "shop-writer": { token: writeToken, role: "write" }, "shop-reader": { token: readToken, role: "read" }, "bi-reader": { token: biRead, role: "read" }, "bi-writer": { token: biWrite, role: "write" } },
     });
     if (compute) {
       const name = `slate-shop-compute-${o.instance}`;
@@ -51,8 +60,9 @@ export const analyticsStack = (o: { instance: string; compute?: boolean; port?: 
       yield* exec("docker", ["run", "-d", "--name", name, "--network", "host", "--cpus", "2", "--memory", "4g", "-e", `PORT=${computePort}`, "-e", `COMPUTE_TOKEN=${computeToken}`, "-e", `S3_ENDPOINT=${f.url}/__lake-s3`, "-e", `S3_ACCESS_KEY_ID=${gatewayKey}`, "-e", "S3_SECRET_ACCESS_KEY=unused", "-e", "MEMORY_LIMIT_MB=3072", "slate-lake-compute:local"]);
       yield* Effect.addFinalizer(() => Effect.ignore(exec("docker", ["rm", "-f", name])));
     }
-    yield* Console.error(`analytics: ${f.url}${compute ? ` (lake-compute :${computePort})` : ""}`);
-    return { fixture: f, url: f.url, team: 1, writeToken, readToken } satisfies AnalyticsStack;
+    const biUrl = `http://127.0.0.1:${biPort}`;
+    yield* Console.error(`analytics: ${f.url}${compute ? ` (lake-compute :${computePort})` : ""}  insights app: ${biUrl}`);
+    return { fixture: f, url: f.url, team: 1, writeToken, readToken, biUrl } satisfies AnalyticsStack;
   });
 
 /** The shop stack (API + storefront). `analytics` null: the shop runs without reporting. */

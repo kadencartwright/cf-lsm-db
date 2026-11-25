@@ -1,0 +1,15 @@
+{
+  "name": "@slate/foldkit-viz",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Dashboard charts as Foldkit views (SVG + HTML): KPI figures, single and multi-series lines, columns, ranked bars, meter lists, tables. Validated light/dark palette tokens in viz.css.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./viz.css": "./src/viz.css"
+  },
+  "dependencies": {
+    "effect": "4.1.4",
+    "foldkit": "0.171.0"
+  }
+}

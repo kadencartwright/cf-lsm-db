@@ -35,6 +35,7 @@
     "scripts/**/*.ts"
   ],
   "exclude": [
-    "apps/shop-web/**"
+    "apps/shop-web/**",
+    "apps/insights-web/**"
   ]
 }

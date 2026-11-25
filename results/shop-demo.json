@@ -1,302 +1,246 @@
 {
-  "at": "2026-11-25T19:35:11.507Z",
-  "people": 200,
-  "days": 14,
-  "requests": 2219,
+  "at": "2026-11-25T20:01:58.595Z",
+  "people": 60,
+  "days": 7,
+  "requests": 650,
   "expected": {
-    "visitors": 211,
-    "orders": 70,
-    "revenueCents": 455400,
-    "buyers": 66,
+    "visitors": 62,
+    "orders": 20,
+    "revenueCents": 158200,
+    "buyers": 19,
     "funnel": [
-      211,
-      116,
-      77,
-      66
+      62,
+      35,
+      21,
+      19
     ],
     "topProducts": [
       {
         "productId": "p-tent",
-        "units": 4,
-        "revenueCents": 87600
+        "units": 3,
+        "revenueCents": 65700
       },
       {
         "productId": "p-knife",
-        "units": 8,
-        "revenueCents": 71200
+        "units": 2,
+        "revenueCents": 17800
       },
       {
-        "productId": "p-stove",
-        "units": 10,
-        "revenueCents": 44000
-      },
-      {
-        "productId": "p-pad",
-        "units": 7,
-        "revenueCents": 32200
+        "productId": "p-pens",
+        "units": 4,
+        "revenueCents": 15600
       },
       {
         "productId": "p-kettle",
-        "units": 5,
-        "revenueCents": 32000
+        "units": 2,
+        "revenueCents": 12800
       },
       {
-        "productId": "p-lantern",
-        "units": 8,
-        "revenueCents": 28800
+        "productId": "p-stand",
+        "units": 1,
+        "revenueCents": 9500
       },
       {
-        "productId": "p-chair",
-        "units": 4,
-        "revenueCents": 27600
+        "productId": "p-stove",
+        "units": 2,
+        "revenueCents": 8800
       },
       {
         "productId": "p-mugs",
-        "units": 6,
-        "revenueCents": 20400
+        "units": 2,
+        "revenueCents": 6800
+      },
+      {
+        "productId": "p-shelf",
+        "units": 1,
+        "revenueCents": 5800
       }
     ],
     "byBrowser": {
       "Firefox": {
-        "visitors": 58,
-        "buyers": 18
+        "visitors": 18,
+        "buyers": 3
       },
       "Edge": {
-        "visitors": 53,
-        "buyers": 13
+        "visitors": 22,
+        "buyers": 7
       },
       "Chrome": {
-        "visitors": 58,
-        "buyers": 14
+        "visitors": 12,
+        "buyers": 3
       },
       "Safari": {
-        "visitors": 56,
-        "buyers": 21
+        "visitors": 15,
+        "buyers": 6
       }
     }
   },
   "insights": {
-    "days": 14,
+    "days": 7,
     "headline": {
-      "visitors": 211,
-      "orders": 70,
-      "revenueCents": 455400,
-      "conversion": 0.3127962085308057,
-      "avgOrderCents": 6506
+      "visitors": 62,
+      "orders": 20,
+      "revenueCents": 158200,
+      "conversion": 0.3064516129032258,
+      "avgOrderCents": 7910
     },
     "visitorsByDay": [
       {
-        "day": "2026-11-12",
-        "value": 14
-      },
-      {
-        "day": "2026-11-13",
-        "value": 16
-      },
-      {
-        "day": "2026-11-14",
-        "value": 26
-      },
-      {
-        "day": "2026-11-15",
-        "value": 29
-      },
-      {
-        "day": "2026-11-16",
-        "value": 47
-      },
-      {
-        "day": "2026-11-17",
-        "value": 31
-      },
-      {
-        "day": "2026-11-18",
-        "value": 35
-      },
-      {
         "day": "2026-11-19",
-        "value": 34
+        "value": 8
       },
       {
         "day": "2026-11-20",
-        "value": 37
+        "value": 14
       },
       {
         "day": "2026-11-21",
-        "value": 36
+        "value": 18
       },
       {
         "day": "2026-11-22",
-        "value": 26
+        "value": 20
       },
       {
         "day": "2026-11-23",
-        "value": 25
+        "value": 14
       },
       {
         "day": "2026-11-24",
-        "value": 21
+        "value": 17
       },
       {
         "day": "2026-11-25",
-        "value": 8
+        "value": 14
       }
     ],
     "revenueByDay": [
       {
-        "day": "2026-11-12",
-        "value": 9000
-      },
-      {
-        "day": "2026-11-13",
-        "value": 8200
-      },
-      {
-        "day": "2026-11-14",
-        "value": 35200
-      },
-      {
-        "day": "2026-11-15",
-        "value": 33600
-      },
-      {
-        "day": "2026-11-16",
-        "value": 50800
-      },
-      {
-        "day": "2026-11-17",
-        "value": 74800
-      },
-      {
-        "day": "2026-11-18",
-        "value": 16400
-      },
-      {
         "day": "2026-11-19",
-        "value": 58700
+        "value": 20300
       },
       {
         "day": "2026-11-20",
-        "value": 33200
+        "value": 18000
       },
       {
         "day": "2026-11-21",
-        "value": 58200
+        "value": 16000
       },
       {
         "day": "2026-11-22",
-        "value": 26200
+        "value": 48200
       },
       {
         "day": "2026-11-23",
-        "value": 23200
+        "value": 15700
       },
       {
         "day": "2026-11-24",
-        "value": 25000
+        "value": 10600
       },
       {
         "day": "2026-11-25",
-        "value": 2900
+        "value": 29400
       }
     ],
     "funnel": [
       {
         "step": "product_viewed",
-        "persons": 211
+        "persons": 62
       },
       {
         "step": "added_to_cart",
-        "persons": 116
+        "persons": 35
       },
       {
         "step": "checkout_started",
-        "persons": 77
+        "persons": 21
       },
       {
         "step": "order_completed",
-        "persons": 66
+        "persons": 19
       }
     ],
     "topProducts": [
       {
         "productId": "p-tent",
         "name": "Two-Person Tent",
-        "units": 4,
-        "revenueCents": 87600
+        "units": 3,
+        "revenueCents": 65700
       },
       {
         "productId": "p-knife",
         "name": "Chef Knife 8in",
-        "units": 8,
-        "revenueCents": 71200
+        "units": 2,
+        "revenueCents": 17800
       },
       {
-        "productId": "p-stove",
-        "name": "Pocket Stove",
-        "units": 10,
-        "revenueCents": 44000
-      },
-      {
-        "productId": "p-pad",
-        "name": "Wool Desk Pad",
-        "units": 7,
-        "revenueCents": 32200
+        "productId": "p-pens",
+        "name": "Fountain Pen Set",
+        "units": 4,
+        "revenueCents": 15600
       },
       {
         "productId": "p-kettle",
         "name": "Gooseneck Kettle",
-        "units": 5,
-        "revenueCents": 32000
+        "units": 2,
+        "revenueCents": 12800
       },
       {
-        "productId": "p-lantern",
-        "name": "Rechargeable Lantern",
-        "units": 8,
-        "revenueCents": 28800
+        "productId": "p-stand",
+        "name": "Oak Monitor Stand",
+        "units": 1,
+        "revenueCents": 9500
       },
       {
-        "productId": "p-chair",
-        "name": "Reading Chair Cushion",
-        "units": 4,
-        "revenueCents": 27600
+        "productId": "p-stove",
+        "name": "Pocket Stove",
+        "units": 2,
+        "revenueCents": 8800
       },
       {
         "productId": "p-mugs",
         "name": "Stoneware Mugs (2)",
-        "units": 6,
-        "revenueCents": 20400
+        "units": 2,
+        "revenueCents": 6800
+      },
+      {
+        "productId": "p-shelf",
+        "name": "Wall Book Ledge",
+        "units": 1,
+        "revenueCents": 5800
       }
     ],
     "byBrowser": [
       {
-        "browser": "Chrome",
-        "visitors": 58,
-        "buyers": 14
+        "browser": "Edge",
+        "visitors": 22,
+        "buyers": 7
       },
       {
         "browser": "Firefox",
-        "visitors": 58,
-        "buyers": 18
+        "visitors": 18,
+        "buyers": 3
       },
       {
         "browser": "Safari",
-        "visitors": 56,
-        "buyers": 21
+        "visitors": 15,
+        "buyers": 6
       },
       {
-        "browser": "Edge",
-        "visitors": 53,
-        "buyers": 13
+        "browser": "Chrome",
+        "visitors": 12,
+        "buyers": 3
       }
     ],
     "freshness": {
-      "tailRows": 18,
-      "coldFiles": 2814,
-      "identityOverrides": 172,
-      "ms": 4991
+      "tailRows": 145,
+      "coldFiles": 574,
+      "identityOverrides": 50,
+      "ms": 1519
     }
   },
-  "convergedSeconds": 5,
+  "convergedSeconds": 1.5,
   "pass": true
 }

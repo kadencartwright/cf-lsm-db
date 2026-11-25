@@ -2,7 +2,7 @@ import { categories, formatCents, type Insights, type Product } from "@slate/sho
 import { Option } from "effect";
 import type { Document, Html, HtmlBuilder } from "foldkit/html";
 import { distinctId } from "./api.ts";
-import { barList, chartCard, columnChart, compact, dataTable, type Hovering, kpiRow, lineChart, meterList, money, moneyAxis, percent } from "./charts.ts";
+import { barList, chartCard, columnChart, compact, dataTable, type Hovering, kpiRow, lineChart, meterList, money, moneyAxis, percent } from "@slate/foldkit-viz";
 import { Message, type Model } from "./main.ts";
 import { AppRoute, accountRouter, cartRouter, checkoutRouter, insightsRouter, productRouter, shopRouter } from "./route.ts";
 

@@ -10,9 +10,9 @@ import { analyticsStack, shopStack } from "./stack.ts";
 
 runLocal(
   Effect.gen(function* () {
-    const analytics = process.env.ANALYTICS === "0" ? null : yield* analyticsStack({ instance: "shop-dev-analytics", port: Number(process.env.ANALYTICS_PORT ?? 1338) });
+    const analytics = process.env.ANALYTICS === "0" ? null : yield* analyticsStack({ instance: "shop-dev-analytics", port: Number(process.env.ANALYTICS_PORT ?? 1338), biPort: Number(process.env.BI_PORT ?? 1342) });
     const shop = yield* shopStack({ instance: "shop-dev", analytics, port: Number(process.env.PORT ?? 1340), webPort: Number(process.env.WEB_PORT ?? 1341) });
-    yield* Console.log(`LOCAL ONLY\n  storefront  ${shop.webUrl}\n  insights    ${shop.webUrl}/insights\n  shop API    ${shop.apiUrl}\n  analytics   ${analytics?.url ?? "(off)"}`);
+    yield* Console.log(`LOCAL ONLY\n  storefront  ${shop.webUrl}\n  insights    ${shop.webUrl}/insights\n  shop API    ${shop.apiUrl}\n  analytics   ${analytics?.url ?? "(off)"}\n  BI app      ${analytics?.biUrl ?? "(off)"}`);
     yield* shop.fixture.exited;
   }),
 );

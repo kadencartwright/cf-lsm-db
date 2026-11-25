@@ -1,0 +1,26 @@
+{
+  "name": "@slate/insights-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-serve insights (BI) app for the product-analytics stack, in Foldkit: trends and funnels builder, saved insights, dashboards.",
+  "scripts": {
+    "build": "vite build",
+    "test": "vitest run -c vitest.config.ts"
+  },
+  "dependencies": {
+    "@effect/platform-browser": "4.1.4",
+    "@slate/foldkit-viz": "workspace:*",
+    "@slate/product-analytics-poc": "workspace:*",
+    "effect": "4.1.4",
+    "foldkit": "0.171.0"
+  },
+  "devDependencies": {
+    "@foldkit/vite-plugin": "0.29.1",
+    "@tailwindcss/vite": "4.3.5",
+    "happy-dom": "20.14.5",
+    "tailwindcss": "4.3.5",
+    "vite": "8.3.8",
+    "vitest": "5.1.2"
+  }
+}

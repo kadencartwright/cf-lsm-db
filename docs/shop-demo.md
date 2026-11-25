@@ -36,6 +36,9 @@ browser ── Foldkit storefront (apps/shop-web) ──/api──► shop API W
   day (columns), the ordered purchase funnel, top products by revenue and
   conversion by browser (meter list). There is a 7/14/30-day range, hover and
   focus tooltips, a table view per chart and dark-mode tokens.
+- **The insights app (BI)**: a self-serve insight builder over the same team,
+  running beside the shop (`apps/insights-web`; see
+  [insights-app.md](insights-app.md)).
 - **lake-compute** gained `json_str(json, key)` / `json_num(json, key)` for
   event properties (the equivalents of PostHog's JSONExtractString / Float).
   No release of `datafusion-functions-json` supports DataFusion 56.
@@ -45,7 +48,7 @@ browser ── Foldkit storefront (apps/shop-web) ──/api──► shop API W
 ```sh
 pnpm --filter @slate/shop demo                  # simulate, then verify the dashboard against ground truth
 pnpm --filter @slate/shop demo -- --keep        # same, then keep running: browse the printed URLs
-pnpm --filter @slate/shop dev                   # both stacks, no simulation (ANALYTICS=0: shop alone)
+pnpm --filter @slate/shop dev                   # both stacks + the BI app, no simulation (ANALYTICS=0: shop alone)
 ```
 
 These need Docker and the `slate-lake-compute:local` image
@@ -58,9 +61,12 @@ These need Docker and the `slate-lake-compute:local` image
   per-browser conversion and backdated history (`SHOP_BACKFILL=1`, dev only).
   It keeps its own ground truth. The dashboard must match it exactly: persons,
   orders, revenue, conversion, every funnel step, top products, per-browser
-  visitors and buyers, and revenue by day. Latest run: 200 people, 2,219 API
-  calls, all eight checks PASS, converged 5 s after the last event
-  (`results/shop-demo.json`).
+  visitors and buyers, and revenue by day. The same totals are then queried
+  through the BI app's `/api` (trends with three series, a browser breakdown,
+  the four-step funnel) and must match too; it also saves an insight and a
+  dashboard. Latest recorded run: 60 people over 7 days, 650 API
+  calls, all eight dashboard checks and six BI checks PASS, converged 1.5 s
+  after the last event (`results/shop-demo.json`).
 - **Tests:** the API in workerd against a fake analytics stack (it records
   exactly what the shop reports), Insights shaping and user-agent parsing, and
   Foldkit story tests for the storefront's update loop and its tracking.
