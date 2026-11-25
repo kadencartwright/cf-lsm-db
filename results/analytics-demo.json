@@ -2,33 +2,33 @@
   "ingest": {
     "events": 20000,
     "requests": 400,
-    "ms": 12571
+    "ms": 12495
   },
   "export": {
     "total": 20000,
-    "snapshots": 24,
-    "dataFiles": 744,
-    "catchUpMs": 2452,
+    "snapshots": 25,
+    "dataFiles": 770,
+    "catchUpMs": 2487,
     "shards": [
       {
         "shard": 0,
         "lastSeq": 100,
-        "steps": 16
+        "steps": 13
       },
       {
         "shard": 1,
         "lastSeq": 100,
-        "steps": 18
+        "steps": 14
       },
       {
         "shard": 2,
         "lastSeq": 100,
-        "steps": 16
+        "steps": 14
       },
       {
         "shard": 3,
         "lastSeq": 100,
-        "steps": 16
+        "steps": 13
       }
     ]
   },
@@ -54,10 +54,10 @@
           "n": 2500,
           "expected": 2500,
           "coldFiles": 186,
-          "pruned": 558,
+          "pruned": 584,
           "tailRows": 0,
-          "ms": 590,
-          "computeMs": 535,
+          "ms": 613,
+          "computeMs": 552,
           "s3Requests": 745
         },
         {
@@ -65,10 +65,10 @@
           "n": 2500,
           "expected": 2500,
           "coldFiles": 372,
-          "pruned": 372,
+          "pruned": 398,
           "tailRows": 0,
-          "ms": 926,
-          "computeMs": 853,
+          "ms": 800,
+          "computeMs": 732,
           "s3Requests": 931
         },
         {
@@ -76,66 +76,66 @@
           "n": 2500,
           "expected": 2500,
           "coldFiles": 558,
-          "pruned": 186,
+          "pruned": 212,
           "tailRows": 0,
-          "ms": 885,
-          "computeMs": 810,
+          "ms": 918,
+          "computeMs": 769,
           "s3Requests": 1117
         },
         {
           "team": 4,
           "n": 2500,
           "expected": 2500,
-          "coldFiles": 744,
-          "pruned": 0,
+          "coldFiles": 743,
+          "pruned": 27,
           "tailRows": 0,
-          "ms": 1036,
-          "computeMs": 907,
-          "s3Requests": 1303
+          "ms": 995,
+          "computeMs": 915,
+          "s3Requests": 1299
         },
         {
           "team": 5,
           "n": 2500,
           "expected": 2500,
-          "coldFiles": 744,
-          "pruned": 0,
+          "coldFiles": 743,
+          "pruned": 27,
           "tailRows": 0,
-          "ms": 1007,
-          "computeMs": 930,
-          "s3Requests": 1303
+          "ms": 1039,
+          "computeMs": 961,
+          "s3Requests": 1302
         },
         {
           "team": 6,
           "n": 2500,
           "expected": 2500,
-          "coldFiles": 558,
-          "pruned": 186,
+          "coldFiles": 557,
+          "pruned": 213,
           "tailRows": 0,
-          "ms": 829,
-          "computeMs": 754,
-          "s3Requests": 1117
+          "ms": 973,
+          "computeMs": 900,
+          "s3Requests": 1116
         },
         {
           "team": 7,
           "n": 2500,
           "expected": 2500,
-          "coldFiles": 372,
-          "pruned": 372,
+          "coldFiles": 397,
+          "pruned": 373,
           "tailRows": 0,
-          "ms": 722,
-          "computeMs": 635,
-          "s3Requests": 931
+          "ms": 690,
+          "computeMs": 622,
+          "s3Requests": 970
         },
         {
           "team": 8,
           "n": 2500,
           "expected": 2500,
           "coldFiles": 186,
-          "pruned": 558,
+          "pruned": 584,
           "tailRows": 0,
-          "ms": 645,
-          "computeMs": 581,
-          "s3Requests": 745
+          "ms": 688,
+          "computeMs": 596,
+          "s3Requests": 743
         }
       ],
       "trends": [
@@ -270,103 +270,79 @@
           "b": 0
         }
       ],
-      "trendsMs": 896,
-      "funnelMs": 900
+      "trendsMs": 901,
+      "funnelMs": 789
     },
     "compaction": {
       "planned": 31,
       "partitions": [
         {
           "dir": "day=2026-09-21",
-          "filesIn": 24,
+          "filesIn": 25,
           "filesOut": 1,
           "records": 276,
-          "serviceMs": 69,
+          "serviceMs": 88,
           "commit": "committed"
         },
         {
           "dir": "day=2026-09-22",
-          "filesIn": 24,
+          "filesIn": 25,
           "filesOut": 1,
           "records": 636,
-          "serviceMs": 94,
+          "serviceMs": 82,
           "commit": "committed"
         },
         {
           "dir": "day=2026-09-23",
-          "filesIn": 24,
+          "filesIn": 25,
           "filesOut": 1,
           "records": 681,
-          "serviceMs": 92,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-09-24",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 645,
-          "serviceMs": 92,
+          "serviceMs": 94,
           "commit": "committed"
         },
         {
           "dir": "day=2026-09-25",
-          "filesIn": 24,
+          "filesIn": 25,
           "filesOut": 1,
           "records": 640,
-          "serviceMs": 93,
+          "serviceMs": 95,
           "commit": "committed"
         },
         {
           "dir": "day=2026-09-26",
-          "filesIn": 24,
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 685,
+          "serviceMs": 97,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-09-28",
+          "filesIn": 25,
           "filesOut": 1,
           "records": 685,
           "serviceMs": 98,
           "commit": "committed"
         },
         {
-          "dir": "day=2026-09-27",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 685,
-          "serviceMs": 92,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-09-28",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 685,
-          "serviceMs": 118,
-          "commit": "committed"
-        },
-        {
           "dir": "day=2026-09-29",
-          "filesIn": 24,
+          "filesIn": 25,
           "filesOut": 1,
           "records": 651,
-          "serviceMs": 122,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-09-30",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 705,
-          "serviceMs": 103,
+          "serviceMs": 95,
           "commit": "committed"
         },
         {
           "dir": "day=2026-10-01",
-          "filesIn": 24,
+          "filesIn": 25,
           "filesOut": 1,
           "records": 656,
-          "serviceMs": 114,
+          "serviceMs": 120,
           "commit": "committed"
         },
         {
           "dir": "day=2026-10-02",
-          "filesIn": 24,
+          "filesIn": 25,
           "filesOut": 1,
           "records": 681,
           "serviceMs": 92,
@@ -374,18 +350,162 @@
         },
         {
           "dir": "day=2026-10-03",
-          "filesIn": 24,
+          "filesIn": 25,
           "filesOut": 1,
           "records": 599,
-          "serviceMs": 95,
+          "serviceMs": 121,
           "commit": "committed"
         },
         {
           "dir": "day=2026-10-04",
-          "filesIn": 24,
+          "filesIn": 25,
           "filesOut": 1,
           "records": 621,
+          "serviceMs": 93,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-06",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 691,
           "serviceMs": 95,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-07",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 682,
+          "serviceMs": 113,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-08",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 696,
+          "serviceMs": 94,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-09",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 681,
+          "serviceMs": 89,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-10",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 689,
+          "serviceMs": 110,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-11",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 694,
+          "serviceMs": 91,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-12",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 657,
+          "serviceMs": 94,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-13",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 631,
+          "serviceMs": 98,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-14",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 708,
+          "serviceMs": 94,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-15",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 651,
+          "serviceMs": 103,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-17",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 689,
+          "serviceMs": 94,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-18",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 664,
+          "serviceMs": 101,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-19",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 683,
+          "serviceMs": 111,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-20",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 662,
+          "serviceMs": 103,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-10-21",
+          "filesIn": 25,
+          "filesOut": 1,
+          "records": 365,
+          "serviceMs": 146,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-09-24",
+          "filesIn": 24,
+          "filesOut": 1,
+          "records": 645,
+          "serviceMs": 91,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-09-27",
+          "filesIn": 24,
+          "filesOut": 1,
+          "records": 685,
+          "serviceMs": 115,
+          "commit": "committed"
+        },
+        {
+          "dir": "day=2026-09-30",
+          "filesIn": 24,
+          "filesOut": 1,
+          "records": 705,
+          "serviceMs": 96,
           "commit": "committed"
         },
         {
@@ -393,87 +513,7 @@
           "filesIn": 24,
           "filesOut": 1,
           "records": 641,
-          "serviceMs": 115,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-06",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 691,
-          "serviceMs": 102,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-07",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 682,
-          "serviceMs": 97,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-08",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 696,
-          "serviceMs": 92,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-09",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 681,
-          "serviceMs": 99,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-10",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 689,
-          "serviceMs": 91,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-11",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 694,
-          "serviceMs": 109,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-12",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 657,
-          "serviceMs": 113,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-13",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 631,
-          "serviceMs": 109,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-14",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 708,
-          "serviceMs": 91,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-15",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 651,
-          "serviceMs": 92,
+          "serviceMs": 95,
           "commit": "committed"
         },
         {
@@ -481,62 +521,22 @@
           "filesIn": 24,
           "filesOut": 1,
           "records": 670,
-          "serviceMs": 119,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-17",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 689,
-          "serviceMs": 92,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-18",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 664,
-          "serviceMs": 110,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-19",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 683,
-          "serviceMs": 125,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-20",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 662,
-          "serviceMs": 90,
-          "commit": "committed"
-        },
-        {
-          "dir": "day=2026-10-21",
-          "filesIn": 24,
-          "filesOut": 1,
-          "records": 365,
-          "serviceMs": 91,
+          "serviceMs": 146,
           "commit": "committed"
         }
       ],
-      "ms": 10500,
-      "at": 1795626366980,
+      "ms": 10948,
+      "at": 1795632206126,
       "maintenance": {
         "expire": {
-          "expired": 54,
+          "expired": 55,
           "kept": 1,
           "leases": 0
         },
         "removeFiles": {
-          "deleted": 1542,
-          "bytes": 10923398,
-          "reachable": 87
+          "deleted": 1595,
+          "bytes": 11258156,
+          "reachable": 88
         }
       },
       "totalDataFilesAfter": 31
@@ -551,8 +551,8 @@
           "coldFiles": 31,
           "pruned": 0,
           "tailRows": 0,
-          "ms": 210,
-          "computeMs": 151,
+          "ms": 246,
+          "computeMs": 146,
           "s3Requests": 155
         },
         {
@@ -562,8 +562,8 @@
           "coldFiles": 31,
           "pruned": 0,
           "tailRows": 0,
-          "ms": 195,
-          "computeMs": 130,
+          "ms": 193,
+          "computeMs": 126,
           "s3Requests": 155
         },
         {
@@ -573,8 +573,8 @@
           "coldFiles": 31,
           "pruned": 0,
           "tailRows": 0,
-          "ms": 273,
-          "computeMs": 211,
+          "ms": 252,
+          "computeMs": 189,
           "s3Requests": 155
         },
         {
@@ -584,8 +584,8 @@
           "coldFiles": 31,
           "pruned": 0,
           "tailRows": 0,
-          "ms": 175,
-          "computeMs": 114,
+          "ms": 147,
+          "computeMs": 86,
           "s3Requests": 155
         },
         {
@@ -595,8 +595,8 @@
           "coldFiles": 31,
           "pruned": 0,
           "tailRows": 0,
-          "ms": 273,
-          "computeMs": 215,
+          "ms": 150,
+          "computeMs": 86,
           "s3Requests": 155
         },
         {
@@ -606,8 +606,8 @@
           "coldFiles": 31,
           "pruned": 0,
           "tailRows": 0,
-          "ms": 212,
-          "computeMs": 110,
+          "ms": 256,
+          "computeMs": 195,
           "s3Requests": 155
         },
         {
@@ -617,8 +617,8 @@
           "coldFiles": 31,
           "pruned": 0,
           "tailRows": 0,
-          "ms": 214,
-          "computeMs": 112,
+          "ms": 157,
+          "computeMs": 92,
           "s3Requests": 155
         },
         {
@@ -628,8 +628,8 @@
           "coldFiles": 31,
           "pruned": 0,
           "tailRows": 0,
-          "ms": 190,
-          "computeMs": 130,
+          "ms": 151,
+          "computeMs": 90,
           "s3Requests": 155
         }
       ],
@@ -765,8 +765,8 @@
           "b": 0
         }
       ],
-      "trendsMs": 209,
-      "funnelMs": 263
+      "trendsMs": 304,
+      "funnelMs": 183
     },
     "readYourWrites": {
       "n": 2800,
@@ -777,7 +777,7 @@
       "idsBefore": 2357,
       "personsBefore": 2357,
       "personsAfter": 2355,
-      "mergeVisibleMs": 221,
+      "mergeVisibleMs": 820,
       "person": "person:u23962",
       "ok": true
     },

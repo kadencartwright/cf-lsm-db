@@ -11,11 +11,12 @@
   "scripts": {
     "typecheck": "tsc -p .",
     "check:boundaries": "node --import tsx scripts/check-boundaries.ts && vitest run --root . --dir scripts",
-    "test": "pnpm typecheck && pnpm check:boundaries && pnpm -r --workspace-concurrency=1 test",
+    "test": "pnpm typecheck && pnpm check:effects && pnpm check:boundaries && pnpm -r --workspace-concurrency=1 test",
     "test:db": "pnpm --filter @slate/lsm-r2-db test",
     "test:lake": "pnpm --filter @slate/lake-iceberg test",
     "test:analytics": "pnpm --filter @slate/product-analytics-poc test",
-    "deploy": "node -e \"console.error('local-only; deploy is intentionally unsupported'); process.exit(1)\""
+    "deploy": "node -e \"console.error('local-only; deploy is intentionally unsupported'); process.exit(1)\"",
+    "check:effects": "node --import tsx scripts/check-floating-effects.ts"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261108.1",
@@ -24,6 +25,8 @@
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vitest": "5.1.2",
-    "@effect/vitest": "4.1.4"
+    "@effect/vitest": "4.1.4",
+    "typescript-api": "npm:typescript@5.9.3",
+    "effect": "4.1.4"
   }
 }

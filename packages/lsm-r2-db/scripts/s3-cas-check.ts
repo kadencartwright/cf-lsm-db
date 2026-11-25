@@ -6,25 +6,15 @@
  *   pnpm s3-check
  */
 import { join } from "node:path";
-import { Console, Effect, FileSystem, Schedule, Stream } from "effect";
-import { ChildProcess } from "effect/process";
+import { Console, Effect, FileSystem, Schedule } from "effect";
 import { s3Store } from "../src/adapters/s3.ts";
 import { fromUtf8, utf8 } from "../src/core/bytes.ts";
 import { runModel } from "../test/support/model.ts";
-import { freePort, root, runLocal } from "./local.ts";
+import { exec, freePort, root, runLocal } from "./local.ts";
 
 export const RUSTFS_IMAGE = "rustfs/rustfs:1.0.6";
 const assert = (c: unknown, m: string) => (c ? Effect.void : Effect.fail(`ASSERTION FAILED: ${m}`));
-/** Run `docker ...args` to completion; its trimmed stdout. */
-const docker = (...args: string[]) =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const h = yield* ChildProcess.make("docker", args, { stdin: "ignore" });
-      const [stdout, code] = yield* Effect.all([h.stdout.pipe(Stream.decodeText(), Stream.mkString), h.exitCode], { concurrency: 2 });
-      if (code !== 0) return yield* Effect.fail(`docker ${args[0]} exited ${code}`);
-      return stdout.trim();
-    }),
-  );
+const docker = (...args: string[]) => exec("docker", args);
 
 runLocal(
   Effect.gen(function* () {

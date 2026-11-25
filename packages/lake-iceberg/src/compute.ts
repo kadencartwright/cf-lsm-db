@@ -132,7 +132,7 @@ export class LakeComputeClient implements LakeCompute {
       const headers: Record<string, string> = { "x-grpc-web": "1", accept: "application/grpc-web+proto" };
       if (this.token) headers.authorization = `Bearer ${this.token}`;
       const req = HttpClientRequest.post(`${this.baseUrl.replace(/\/$/, "")}/${SERVICE}/${method}`, { headers, body: HttpBody.uint8Array(body, "application/grpc-web+proto") });
-      const transport = (e: { message: string }) => new ComputeError({ grpcStatus: -1, message: e.message });
+      const transport = (e: { message: string; cause?: unknown }) => new ComputeError({ grpcStatus: -1, message: e.cause ? `${e.message}: ${String((e.cause as { message?: string })?.message ?? e.cause)}` : e.message });
       const res = yield* this.http.execute(req).pipe(Effect.mapError(transport));
       const hs = res.headers["grpc-status"] ?? null;
       if (hs !== null && hs !== "0") return yield* new ComputeError({ grpcStatus: Number(hs), message: decodeURIComponent(res.headers["grpc-message"] ?? "") });

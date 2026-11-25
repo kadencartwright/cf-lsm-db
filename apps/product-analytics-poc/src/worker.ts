@@ -28,9 +28,9 @@
 import { type CatalogEnv, IcebergCatalogDO, routeCatalog } from "@slate/lake-iceberg/catalog/worker";
 import { handleS3Gateway, type LakeComputeContainer } from "@slate/lake-iceberg/compute/container";
 import { shardFor, utf8 } from "@slate/lsm-r2-db";
-import { bodyJson, createSlateHandler, type Env as EngineEnv, json, requireRole, respond, type RouteLayer, ShardOwner, shardClient, WorkerContext, WorkerEnv } from "@slate/lsm-r2-db/cloudflare";
-import { Effect, Layer } from "effect";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { authenticate, bodyJson, createSlateHandler, type Env as EngineEnv, json, requireRole, respond, type RouteLayer, ShardOwner, shardClient, WorkerContext, WorkerEnv } from "@slate/lsm-r2-db/cloudflare";
+import { Effect } from "effect";
+import { HttpRouter, HttpServerRequest } from "effect/http";
 import { ExportCoordinator } from "./coordinator.ts";
 import { FreshQuery } from "./fresh-query.ts";
 import { appliedThrough, checkDistinctId, IDENTITY_CURSOR, IdentityError, idfKey, latestPairOp, overridesPrefix, pairFactKey, parkedPrefix, personOf, precheckLink } from "./identity.ts";
@@ -257,22 +257,22 @@ const analytics = Effect.gen(function* () {
   return json({ error: "NotFound" }, 404);
 });
 
-/** /iceberg/* → the catalog DOs (its own OAuth2 when CATALOG_AUTH_SECRET is set, else the engine admin token). */
-const iceberg = Effect.gen(function* () {
-  const env = yield* analyticsEnv;
-  if (!env.CATALOG_AUTH_SECRET) yield* requireRole("admin");
-  const web = yield* HttpServerRequest.toWeb(yield* HttpServerRequest.HttpServerRequest);
-  return HttpServerResponse.fromWeb(yield* routeCatalog(web, env));
-});
+/**
+ * Pass-through (web Request/Response untouched, before routing):
+ *  /iceberg/*    → the catalog DOs (its own OAuth2 when CATALOG_AUTH_SECRET is set, else the engine admin token);
+ *  /__lake-s3/*  → DEV ONLY (LAKE_GATEWAY_KEY set): the S3 subset lake-compute uses, for a local container.
+ */
+const passthrough = (req: Request, env: AnalyticsEnv): Effect.Effect<Response | null> => {
+  const path = new URL(req.url).pathname;
+  if (path.startsWith("/__lake-s3/") && env.LAKE_GATEWAY_KEY) return handleS3Gateway(req, env as never, { pathPrefix: "/__lake-s3", accessKey: env.LAKE_GATEWAY_KEY });
+  if (!path.startsWith("/iceberg/")) return Effect.succeed(null);
+  return Effect.gen(function* () {
+    if (!env.CATALOG_AUTH_SECRET) yield* authenticate(req.headers.get("authorization"), env.SLATE_API_TOKENS, "admin");
+    return yield* routeCatalog(req, env);
+  }).pipe(Effect.catch((x) => Effect.succeed(errorResponseWeb(x))));
+};
+const errorResponseWeb = (x: { _tag: string; message: string }) => Response.json({ error: x._tag, message: x.message }, { status: x._tag === "Unauthorized" ? 401 : x._tag === "Forbidden" ? 403 : 500 });
 
-/** /__lake-s3/* (DEV ONLY, LAKE_GATEWAY_KEY set): the S3 subset lake-compute uses, for a local container. */
-const lakeS3 = Effect.gen(function* () {
-  const env = yield* analyticsEnv;
-  if (!env.LAKE_GATEWAY_KEY) return json({ error: "NotFound" }, 404);
-  const web = yield* HttpServerRequest.toWeb(yield* HttpServerRequest.HttpServerRequest);
-  return HttpServerResponse.fromWeb(yield* handleS3Gateway(web, env as never, { pathPrefix: "/__lake-s3", accessKey: env.LAKE_GATEWAY_KEY }));
-});
+const routes: RouteLayer = HttpRouter.add("*", "/analytics/v1/*", respond(analytics));
 
-const routes: RouteLayer = Layer.mergeAll(HttpRouter.add("*", "/analytics/v1/*", respond(analytics)), HttpRouter.add("*", "/iceberg/*", respond(iceberg)), HttpRouter.add("*", "/__lake-s3/*", respond(lakeS3)));
-
-export default createSlateHandler<AnalyticsEnv>({ routes, health: () => ({ app: "product-analytics-poc" }) });
+export default createSlateHandler<AnalyticsEnv>({ routes, passthrough, health: () => ({ app: "product-analytics-poc" }) });

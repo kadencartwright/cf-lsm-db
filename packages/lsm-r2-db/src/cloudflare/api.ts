@@ -359,6 +359,12 @@ export interface SlateHandlerOptions<E extends Env> {
   routes?: RouteLayer;
   /** Extra health fields. */
   health?: (env: E) => Record<string, unknown>;
+  /**
+   * Requests served before routing, with web Request/Response passed through
+   * untouched (proxies and gateways whose headers must survive exactly, e.g.
+   * Content-Length on HEAD). Return null to fall through to the routes.
+   */
+  passthrough?: (req: Request, env: E, ctx: ExecutionContext) => Effect.Effect<Response | null>;
 }
 
 /** Compose the engine's Worker entry (fetch + compaction queue consumer). */
@@ -375,7 +381,9 @@ export function createSlateHandler<E extends Env = Env>(o: SlateHandlerOptions<E
   return {
     fetch(req: Request, env: E, ctx: ExecutionContext): Promise<Response> {
       web ??= make();
-      return web.handler(req, Context.make(WorkerEnv, env as Env).pipe(Context.add(WorkerContext, ctx)));
+      const routed = () => web!.handler(req, Context.make(WorkerEnv, env as Env).pipe(Context.add(WorkerContext, ctx)));
+      if (!o.passthrough) return routed();
+      return Effect.runPromise(o.passthrough(req, env, ctx)).then((r) => r ?? routed());
     },
     queue(batch: MessageBatch<CompactionMessage>, env: E): Promise<void> {
       return Effect.runPromise(consumeCompactions(batch, env));

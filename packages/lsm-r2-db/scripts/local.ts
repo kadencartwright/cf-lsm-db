@@ -267,3 +267,34 @@ export const r2Files = Effect.gen(function* () {
   }
   return out;
 });
+
+/** A command exited with an unexpected code. */
+export class CommandError extends Schema.TaggedError<CommandError>()("CommandError", { command: Schema.String, exitCode: Schema.Number, stderr: Schema.String }) {}
+
+/**
+ * Run `command args…` to completion and return its trimmed stdout. `stdin` is
+ * written to the process; `okCodes` (default [0]) are successful exit codes;
+ * `inherit` streams the child's output to this process instead of capturing it.
+ */
+export const exec = (command: string, args: readonly string[], o: { stdin?: string; okCodes?: readonly number[]; inherit?: boolean } = {}) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const h = yield* ChildProcess.make(command, args, {
+        stdin: o.stdin === undefined ? "ignore" : Stream.make(new TextEncoder().encode(o.stdin)),
+        ...(o.inherit ? { stdout: "inherit" as const, stderr: "inherit" as const } : {}),
+      }).pipe(Effect.mapError((e) => new CommandError({ command: `${command} ${args[0] ?? ""}`, exitCode: -1, stderr: e.message })));
+      const text = (s: Stream.Stream<Uint8Array, unknown>) => s.pipe(Stream.decodeText(), Stream.mkString, Effect.orElseSucceed(() => ""));
+      const [stdout, stderr, code] = yield* Effect.all([o.inherit ? Effect.succeed("") : text(h.stdout), o.inherit ? Effect.succeed("") : text(h.stderr), h.exitCode.pipe(Effect.orElseSucceed(() => -1))], { concurrency: 3 });
+      if (!(o.okCodes ?? [0]).includes(code as number)) return yield* new CommandError({ command: `${command} ${args[0] ?? ""}`, exitCode: code as number, stderr: stderr.slice(-2000) });
+      return stdout.trim();
+    }),
+  );
+
+/** Each stdout line of a long-running command, as it arrives (the process ends with the stream's scope). */
+export const execLines = (command: string, args: readonly string[]) =>
+  Stream.unwrap(
+    ChildProcess.make(command, args, { stdin: "ignore" }).pipe(
+      Effect.map((h) => h.stdout.pipe(Stream.decodeText(), Stream.splitLines)),
+      Effect.mapError((e) => new CommandError({ command: `${command} ${args[0] ?? ""}`, exitCode: -1, stderr: e.message })),
+    ),
+  );

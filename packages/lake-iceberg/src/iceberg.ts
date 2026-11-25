@@ -275,7 +275,7 @@ export class IcebergAppender {
           yield* this.cleanup(created);
           return { status: "already-committed", snapshotId: String(md["current-snapshot-id"]), files: 0, rows: 0, bytes: 0, attempts: attempt, ms: Date.now() - t0 };
         }
-        Effect.sleep(20 * attempt);
+        yield* Effect.sleep(20 * attempt);
       }
       return yield* new LakeError({ message: `append to ${this.ns}.${this.table} gave up after ${o.maxAttempts ?? 10} conflicting attempts` });
     });
