@@ -13,5 +13,5 @@
     "verbatimModuleSyntax": false,
     "types": ["@cloudflare/workers-types", "node", "@cloudflare/vitest-plugin/types"]
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "infra/**/*.ts", "alchemy.run.ts", "vitest.config.ts", "vitest.node.config.ts"]
+  "include": ["src/**/*.ts", "rivet/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "infra/**/*.ts", "alchemy.run.ts", "vitest.config.ts", "vitest.node.config.ts"]
 }

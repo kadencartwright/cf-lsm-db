@@ -21,13 +21,20 @@
     "bench": "node --import tsx scripts/bench.ts",
     "reset": "node -e \"for (const d of ['.alchemy','.local']) require('fs').rmSync(d,{recursive:true,force:true})\"",
     "deploy": "node -e \"console.error('cloudflare-slate is local-only; deploy is intentionally unsupported'); process.exit(1)\"",
-    "max-throughput": "node --import tsx scripts/max-throughput.ts"
+    "max-throughput": "node --import tsx scripts/max-throughput.ts",
+    "s3-check": "node --import tsx scripts/s3-cas-check.ts",
+    "rivet:up": "node --import tsx scripts/rivet.ts up",
+    "rivet:down": "node --import tsx scripts/rivet.ts down",
+    "rivet:bench": "node --import tsx scripts/rivet-bench.ts",
+    "rivet:max": "node --import tsx scripts/rivet-max.ts"
   },
   "dependencies": {
     "effect": "4.1.4"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@alchemy.run/docker": "2.0.0-beta.87",
+    "@alchemy.run/rivet": "2.0.0-beta.87",
     "@cloudflare/vitest-plugin": "1.7.0",
     "@cloudflare/workers-types": "5.20261108.1",
     "@effect/platform-node": "4.1.4",

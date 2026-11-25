@@ -1,0 +1,3053 @@
+{
+  "env": {
+    "cpu": "AMD Ryzen 9 8945HS w/ Radeon 780M Graphics",
+    "logicalCpus": 16,
+    "date": "2026-11-25T01:05:02.154Z",
+    "cellMs": 4000,
+    "apiReplicas": 8,
+    "rustfs": "rustfs/rustfs:1.0.6 (1 container, container disk layer on ext4/LVM)",
+    "storage": "disk",
+    "rivetEngine": "rivetdev/engine:3.0.0",
+    "valueBytes": 128
+  },
+  "summary": [
+    {
+      "nodes": 1,
+      "write": {
+        "storage": "disk",
+        "nodes": 1,
+        "workload": "write",
+        "shards": 4,
+        "conc": 2048,
+        "opsPerSec": 2852,
+        "p50": 289,
+        "p99": 422.7,
+        "errors": 0,
+        "errs": {},
+        "hostCpuBusyPct": 30,
+        "cpuPctOfOneCore": {
+          "api": 151,
+          "loadgen": 101,
+          "rivetNodes": 295,
+          "rivetEngine": 153,
+          "rustfs": 16
+        }
+      },
+      "batch": {
+        "storage": "disk",
+        "nodes": 1,
+        "workload": "batch",
+        "shards": 16,
+        "conc": 1024,
+        "opsPerSec": 2082,
+        "p50": 330.2,
+        "p99": 588.4,
+        "errors": 0,
+        "errs": {},
+        "hostCpuBusyPct": 26,
+        "cpuPctOfOneCore": {
+          "api": 156,
+          "loadgen": 104,
+          "rivetNodes": 279,
+          "rivetEngine": 136,
+          "rustfs": 44
+        }
+      },
+      "read": {
+        "storage": "disk",
+        "nodes": 1,
+        "workload": "read",
+        "shards": 16,
+        "conc": 128,
+        "opsPerSec": 3251,
+        "p50": 37.9,
+        "p99": 61.8,
+        "errors": 0,
+        "errs": {},
+        "hostCpuBusyPct": 67,
+        "cpuPctOfOneCore": {
+          "api": 153,
+          "loadgen": 56,
+          "rivetNodes": 302,
+          "rivetEngine": 153,
+          "rustfs": 16
+        }
+      },
+      "placement": {
+        "23134afbc8fd": 16
+      }
+    },
+    {
+      "nodes": 2,
+      "write": {
+        "storage": "disk",
+        "nodes": 2,
+        "workload": "write",
+        "shards": 4,
+        "conc": 1024,
+        "opsPerSec": 3555,
+        "p50": 255.8,
+        "p99": 366.5,
+        "errors": 0,
+        "errs": {},
+        "hostCpuBusyPct": 68,
+        "cpuPctOfOneCore": {
+          "rivetNodes": 350,
+          "api": 199,
+          "loadgen": 112,
+          "rivetEngine": 161,
+          "rustfs": 22
+        }
+      },
+      "batch": {
+        "storage": "disk",
+        "nodes": 2,
+        "workload": "batch",
+        "shards": 16,
+        "conc": 2048,
+        "opsPerSec": 2374,
+        "p50": 328.3,
+        "p99": 450.3,
+        "errors": 89,
+        "errs": {
+          "HTTP 500": 89
+        },
+        "hostCpuBusyPct": 31,
+        "cpuPctOfOneCore": {
+          "rivetNodes": 323,
+          "api": 158,
+          "loadgen": 102,
+          "rivetEngine": 137,
+          "rustfs": 56
+        }
+      },
+      "read": {
+        "storage": "disk",
+        "nodes": 2,
+        "workload": "read",
+        "shards": 16,
+        "conc": 512,
+        "opsPerSec": 5784,
+        "p50": 85.7,
+        "p99": 138,
+        "errors": 0,
+        "errs": {},
+        "hostCpuBusyPct": 75,
+        "cpuPctOfOneCore": {
+          "rivetNodes": 461,
+          "api": 222,
+          "loadgen": 103,
+          "rivetEngine": 260,
+          "rustfs": 25
+        }
+      },
+      "placement": {
+        "b7c689c01b38": 8,
+        "1f0a460b32b5": 8
+      }
+    },
+    {
+      "nodes": 4,
+      "write": {
+        "storage": "disk",
+        "nodes": 4,
+        "workload": "write",
+        "shards": 4,
+        "conc": 1024,
+        "opsPerSec": 3016,
+        "p50": 292.7,
+        "p99": 987.2,
+        "errors": 0,
+        "errs": {},
+        "hostCpuBusyPct": 61,
+        "cpuPctOfOneCore": {
+          "rivetNodes": 314,
+          "api": 175,
+          "loadgen": 99,
+          "rivetEngine": 149,
+          "rustfs": 20
+        }
+      },
+      "batch": {
+        "storage": "disk",
+        "nodes": 4,
+        "workload": "batch",
+        "shards": 16,
+        "conc": 2048,
+        "opsPerSec": 2117,
+        "p50": 343.8,
+        "p99": 435.8,
+        "errors": 271,
+        "errs": {
+          "HTTP 500": 271
+        },
+        "hostCpuBusyPct": 43,
+        "cpuPctOfOneCore": {
+          "rivetNodes": 305,
+          "api": 148,
+          "loadgen": 118,
+          "rivetEngine": 131,
+          "rustfs": 52
+        }
+      },
+      "read": {
+        "storage": "disk",
+        "nodes": 4,
+        "workload": "read",
+        "shards": 16,
+        "conc": 512,
+        "opsPerSec": 6241,
+        "p50": 79.4,
+        "p99": 132.7,
+        "errors": 0,
+        "errs": {},
+        "hostCpuBusyPct": 78,
+        "cpuPctOfOneCore": {
+          "rivetNodes": 513,
+          "api": 243,
+          "loadgen": 121,
+          "rivetEngine": 316,
+          "rustfs": 10
+        }
+      },
+      "placement": {
+        "a46762a5e770": 7,
+        "f8aeb2ac5d46": 4,
+        "143a47e8f44c": 3,
+        "6b2ebc1fdff5": 2
+      }
+    },
+    {
+      "nodes": 8,
+      "write": {
+        "storage": "disk",
+        "nodes": 8,
+        "workload": "write",
+        "shards": 4,
+        "conc": 1024,
+        "opsPerSec": 3378,
+        "p50": 201.3,
+        "p99": 308.4,
+        "errors": 0,
+        "errs": {},
+        "hostCpuBusyPct": 45,
+        "cpuPctOfOneCore": {
+          "rivetNodes": 386,
+          "api": 195,
+          "loadgen": 100,
+          "rivetEngine": 168,
+          "rustfs": 27
+        }
+      },
+      "batch": {
+        "storage": "disk",
+        "nodes": 8,
+        "workload": "batch",
+        "shards": 16,
+        "conc": 2048,
+        "opsPerSec": 1800,
+        "p50": 368.9,
+        "p99": 490.9,
+        "errors": 146,
+        "errs": {
+          "HTTP 500": 146
+        },
+        "hostCpuBusyPct": 42,
+        "cpuPctOfOneCore": {
+          "rivetNodes": 299,
+          "api": 144,
+          "loadgen": 114,
+          "rivetEngine": 117,
+          "rustfs": 50
+        }
+      },
+      "read": {
+        "storage": "disk",
+        "nodes": 8,
+        "workload": "read",
+        "shards": 16,
+        "conc": 128,
+        "opsPerSec": 6014,
+        "p50": 20.4,
+        "p99": 35.8,
+        "errors": 0,
+        "errs": {},
+        "hostCpuBusyPct": 85,
+        "cpuPctOfOneCore": {
+          "rivetNodes": 640,
+          "api": 259,
+          "loadgen": 108,
+          "rivetEngine": 285,
+          "rustfs": 36
+        }
+      },
+      "placement": {
+        "eb77a845e59d": 2,
+        "295ce94deff9": 3,
+        "6f5348cdc5f1": 3,
+        "4e788bac70a6": 2,
+        "aed338f9c830": 2,
+        "91749026001c": 3,
+        "16090cd7e3be": 1
+      }
+    }
+  ],
+  "rows": [
+    {
+      "storage": "disk",
+      "nodes": 0,
+      "workload": "raw-s3-cond-put",
+      "shards": 0,
+      "conc": 16,
+      "opsPerSec": 343,
+      "p50": 44,
+      "p99": 95.5
+    },
+    {
+      "storage": "disk",
+      "nodes": 0,
+      "workload": "raw-s3-cond-put",
+      "shards": 0,
+      "conc": 64,
+      "opsPerSec": 355,
+      "p50": 178,
+      "p99": 251.4
+    },
+    {
+      "storage": "disk",
+      "nodes": 0,
+      "workload": "raw-s3-cond-put",
+      "shards": 0,
+      "conc": 256,
+      "opsPerSec": 380,
+      "p50": 781.5,
+      "p99": 917.9
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 1,
+      "conc": 32,
+      "opsPerSec": 433,
+      "p50": 71.1,
+      "p99": 100.3,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 15,
+      "cpuPctOfOneCore": {
+        "api": 29,
+        "loadgen": 19,
+        "rivetNodes": 87,
+        "rivetEngine": 31,
+        "rustfs": 19
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 1,
+      "conc": 64,
+      "opsPerSec": 870,
+      "p50": 73.1,
+      "p99": 87.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 23,
+      "cpuPctOfOneCore": {
+        "api": 64,
+        "loadgen": 32,
+        "rivetNodes": 162,
+        "rivetEngine": 56,
+        "rustfs": 19
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 1,
+      "conc": 128,
+      "opsPerSec": 1675,
+      "p50": 74.9,
+      "p99": 103.3,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 34,
+      "cpuPctOfOneCore": {
+        "api": 99,
+        "loadgen": 49,
+        "rivetNodes": 223,
+        "rivetEngine": 85,
+        "rustfs": 16
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 1,
+      "conc": 256,
+      "opsPerSec": 2344,
+      "p50": 103.7,
+      "p99": 229.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 38,
+      "cpuPctOfOneCore": {
+        "api": 129,
+        "loadgen": 78,
+        "rivetNodes": 285,
+        "rivetEngine": 112,
+        "rustfs": 13
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 1,
+      "conc": 512,
+      "opsPerSec": 1312,
+      "p50": 218.6,
+      "p99": 947.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 24,
+      "cpuPctOfOneCore": {
+        "api": 131,
+        "loadgen": 81,
+        "rivetNodes": 254,
+        "rivetEngine": 122,
+        "rustfs": 32
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 1,
+      "conc": 1024,
+      "opsPerSec": 2833,
+      "p50": 226.2,
+      "p99": 1360.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 40,
+      "cpuPctOfOneCore": {
+        "api": 152,
+        "loadgen": 91,
+        "rivetNodes": 318,
+        "rivetEngine": 147,
+        "rustfs": 11
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 1,
+      "conc": 2048,
+      "opsPerSec": 2565,
+      "p50": 250.3,
+      "p99": 2366.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 26,
+      "cpuPctOfOneCore": {
+        "api": 148,
+        "loadgen": 109,
+        "rivetNodes": 331,
+        "rivetEngine": 147,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 4,
+      "conc": 32,
+      "opsPerSec": 405,
+      "p50": 74.6,
+      "p99": 115.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 16,
+      "cpuPctOfOneCore": {
+        "api": 36,
+        "loadgen": 18,
+        "rivetNodes": 67,
+        "rivetEngine": 28,
+        "rustfs": 48
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 4,
+      "conc": 64,
+      "opsPerSec": 698,
+      "p50": 86.6,
+      "p99": 127.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 21,
+      "cpuPctOfOneCore": {
+        "api": 60,
+        "loadgen": 23,
+        "rivetNodes": 103,
+        "rivetEngine": 44,
+        "rustfs": 47
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 4,
+      "conc": 128,
+      "opsPerSec": 1225,
+      "p50": 96.8,
+      "p99": 158.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 26,
+      "cpuPctOfOneCore": {
+        "api": 77,
+        "loadgen": 43,
+        "rivetNodes": 169,
+        "rivetEngine": 68,
+        "rustfs": 35
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 4,
+      "conc": 256,
+      "opsPerSec": 2021,
+      "p50": 120.5,
+      "p99": 189,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 36,
+      "cpuPctOfOneCore": {
+        "api": 112,
+        "loadgen": 60,
+        "rivetNodes": 231,
+        "rivetEngine": 99,
+        "rustfs": 32
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 4,
+      "conc": 512,
+      "opsPerSec": 2684,
+      "p50": 179.9,
+      "p99": 267.3,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 42,
+      "cpuPctOfOneCore": {
+        "api": 142,
+        "loadgen": 88,
+        "rivetNodes": 253,
+        "rivetEngine": 133,
+        "rustfs": 19
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 4,
+      "conc": 1024,
+      "opsPerSec": 2761,
+      "p50": 255.5,
+      "p99": 1400.3,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 35,
+      "cpuPctOfOneCore": {
+        "api": 160,
+        "loadgen": 97,
+        "rivetNodes": 293,
+        "rivetEngine": 146,
+        "rustfs": 14
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 4,
+      "conc": 2048,
+      "opsPerSec": 2852,
+      "p50": 289,
+      "p99": 422.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 30,
+      "cpuPctOfOneCore": {
+        "api": 151,
+        "loadgen": 101,
+        "rivetNodes": 295,
+        "rivetEngine": 153,
+        "rustfs": 16
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 280,
+      "p50": 110.7,
+      "p99": 148.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 13,
+      "cpuPctOfOneCore": {
+        "api": 27,
+        "loadgen": 12,
+        "rivetNodes": 49,
+        "rivetEngine": 21,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 242,
+      "p50": 253.9,
+      "p99": 448.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 14,
+      "cpuPctOfOneCore": {
+        "api": 24,
+        "loadgen": 16,
+        "rivetNodes": 49,
+        "rivetEngine": 21,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 441,
+      "p50": 266.2,
+      "p99": 432.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 17,
+      "cpuPctOfOneCore": {
+        "api": 41,
+        "loadgen": 21,
+        "rivetNodes": 70,
+        "rivetEngine": 34,
+        "rustfs": 54
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 825,
+      "p50": 270.7,
+      "p99": 490.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 24,
+      "cpuPctOfOneCore": {
+        "api": 51,
+        "loadgen": 27,
+        "rivetNodes": 94,
+        "rivetEngine": 45,
+        "rustfs": 59
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 1826,
+      "p50": 263.8,
+      "p99": 347.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 35,
+      "cpuPctOfOneCore": {
+        "api": 98,
+        "loadgen": 55,
+        "rivetNodes": 195,
+        "rivetEngine": 95,
+        "rustfs": 52
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 16,
+      "conc": 1024,
+      "opsPerSec": 2536,
+      "p50": 317.6,
+      "p99": 427.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 27,
+      "cpuPctOfOneCore": {
+        "api": 144,
+        "loadgen": 96,
+        "rivetNodes": 261,
+        "rivetEngine": 127,
+        "rustfs": 46
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 16,
+      "conc": 2048,
+      "opsPerSec": 2320,
+      "p50": 352.9,
+      "p99": 479.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 29,
+      "cpuPctOfOneCore": {
+        "api": 134,
+        "loadgen": 88,
+        "rivetNodes": 253,
+        "rivetEngine": 122,
+        "rustfs": 43
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 268,
+      "p50": 109.1,
+      "p99": 193,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 15,
+      "cpuPctOfOneCore": {
+        "api": 30,
+        "loadgen": 13,
+        "rivetNodes": 45,
+        "rivetEngine": 21,
+        "rustfs": 50
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 277,
+      "p50": 203.6,
+      "p99": 323.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 14,
+      "cpuPctOfOneCore": {
+        "api": 29,
+        "loadgen": 16,
+        "rivetNodes": 56,
+        "rivetEngine": 24,
+        "rustfs": 56
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 393,
+      "p50": 295.8,
+      "p99": 541.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 15,
+      "cpuPctOfOneCore": {
+        "api": 39,
+        "loadgen": 21,
+        "rivetNodes": 69,
+        "rivetEngine": 32,
+        "rustfs": 52
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 834,
+      "p50": 280.7,
+      "p99": 367,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 22,
+      "cpuPctOfOneCore": {
+        "api": 68,
+        "loadgen": 32,
+        "rivetNodes": 120,
+        "rivetEngine": 55,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 1664,
+      "p50": 289.9,
+      "p99": 461,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 35,
+      "cpuPctOfOneCore": {
+        "api": 109,
+        "loadgen": 53,
+        "rivetNodes": 200,
+        "rivetEngine": 96,
+        "rustfs": 52
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 1024,
+      "opsPerSec": 2082,
+      "p50": 330.2,
+      "p99": 588.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 26,
+      "cpuPctOfOneCore": {
+        "api": 156,
+        "loadgen": 104,
+        "rivetNodes": 279,
+        "rivetEngine": 136,
+        "rustfs": 44
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 2048,
+      "opsPerSec": 2082,
+      "p50": 374.2,
+      "p99": 593.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 40,
+      "cpuPctOfOneCore": {
+        "api": 128,
+        "loadgen": 92,
+        "rivetNodes": 252,
+        "rivetEngine": 119,
+        "rustfs": 42
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "write",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 880,
+      "p50": 278.6,
+      "p99": 366,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 26,
+      "cpuPctOfOneCore": {
+        "api": 63,
+        "loadgen": 37,
+        "rivetNodes": 99,
+        "rivetEngine": 54,
+        "rustfs": 52
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "read",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 2968,
+      "p50": 10.4,
+      "p99": 18.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 57,
+      "cpuPctOfOneCore": {
+        "api": 160,
+        "loadgen": 72,
+        "rivetNodes": 249,
+        "rivetEngine": 166,
+        "rustfs": 14
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "read",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 3016,
+      "p50": 19.6,
+      "p99": 66.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 66,
+      "cpuPctOfOneCore": {
+        "api": 151,
+        "loadgen": 60,
+        "rivetNodes": 223,
+        "rivetEngine": 147,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "read",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 3251,
+      "p50": 37.9,
+      "p99": 61.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 67,
+      "cpuPctOfOneCore": {
+        "api": 153,
+        "loadgen": 56,
+        "rivetNodes": 302,
+        "rivetEngine": 153,
+        "rustfs": 16
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "read",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 3089,
+      "p50": 79.2,
+      "p99": 139.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 69,
+      "cpuPctOfOneCore": {
+        "api": 139,
+        "loadgen": 61,
+        "rivetNodes": 306,
+        "rivetEngine": 143,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 1,
+      "workload": "read",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 3132,
+      "p50": 154.4,
+      "p99": 210.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 66,
+      "cpuPctOfOneCore": {
+        "api": 132,
+        "loadgen": 55,
+        "rivetNodes": 320,
+        "rivetEngine": 149,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 1,
+      "conc": 32,
+      "opsPerSec": 448,
+      "p50": 70.1,
+      "p99": 86.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 27,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 99,
+        "api": 33,
+        "loadgen": 19,
+        "rivetEngine": 29,
+        "rustfs": 18
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 1,
+      "conc": 64,
+      "opsPerSec": 808,
+      "p50": 75.6,
+      "p99": 132.6,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 22,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 134,
+        "api": 52,
+        "loadgen": 24,
+        "rivetEngine": 46,
+        "rustfs": 17
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 1,
+      "conc": 128,
+      "opsPerSec": 1422,
+      "p50": 85.2,
+      "p99": 120.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 27,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 222,
+        "api": 92,
+        "loadgen": 42,
+        "rivetEngine": 81,
+        "rustfs": 16
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 1,
+      "conc": 256,
+      "opsPerSec": 2515,
+      "p50": 97.6,
+      "p99": 129.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 41,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 326,
+        "api": 137,
+        "loadgen": 84,
+        "rivetEngine": 120,
+        "rustfs": 13
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 1,
+      "conc": 512,
+      "opsPerSec": 2824,
+      "p50": 174.5,
+      "p99": 219.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 47,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 310,
+        "api": 147,
+        "loadgen": 78,
+        "rivetEngine": 134,
+        "rustfs": 11
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 1,
+      "conc": 1024,
+      "opsPerSec": 2787,
+      "p50": 221.4,
+      "p99": 1375.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 43,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 296,
+        "api": 147,
+        "loadgen": 86,
+        "rivetEngine": 138,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 1,
+      "conc": 2048,
+      "opsPerSec": 2155,
+      "p50": 264.4,
+      "p99": 2484.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 32,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 215,
+        "api": 135,
+        "loadgen": 91,
+        "rivetEngine": 125,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 4,
+      "conc": 32,
+      "opsPerSec": 424,
+      "p50": 71.5,
+      "p99": 105.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 24,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 81,
+        "api": 33,
+        "loadgen": 18,
+        "rivetEngine": 27,
+        "rustfs": 47
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 4,
+      "conc": 64,
+      "opsPerSec": 796,
+      "p50": 76.7,
+      "p99": 109.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 40,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 129,
+        "api": 59,
+        "loadgen": 31,
+        "rivetEngine": 46,
+        "rustfs": 47
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 4,
+      "conc": 128,
+      "opsPerSec": 1303,
+      "p50": 90.8,
+      "p99": 143.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 57,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 209,
+        "api": 89,
+        "loadgen": 51,
+        "rivetEngine": 70,
+        "rustfs": 41
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 4,
+      "conc": 256,
+      "opsPerSec": 2081,
+      "p50": 116.5,
+      "p99": 181.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 65,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 272,
+        "api": 121,
+        "loadgen": 75,
+        "rivetEngine": 103,
+        "rustfs": 40
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 4,
+      "conc": 512,
+      "opsPerSec": 2998,
+      "p50": 161.2,
+      "p99": 222.3,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 75,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 344,
+        "api": 161,
+        "loadgen": 94,
+        "rivetEngine": 142,
+        "rustfs": 26
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 4,
+      "conc": 1024,
+      "opsPerSec": 3555,
+      "p50": 255.8,
+      "p99": 366.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 68,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 350,
+        "api": 199,
+        "loadgen": 112,
+        "rivetEngine": 161,
+        "rustfs": 22
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 4,
+      "conc": 2048,
+      "opsPerSec": 2492,
+      "p50": 293.4,
+      "p99": 1515.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 55,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 294,
+        "api": 183,
+        "loadgen": 136,
+        "rivetEngine": 165,
+        "rustfs": 19
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 316,
+      "p50": 99.9,
+      "p99": 160.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 30,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 60,
+        "api": 23,
+        "loadgen": 10,
+        "rivetEngine": 20,
+        "rustfs": 62
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 228,
+      "p50": 259.3,
+      "p99": 329.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 23,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 60,
+        "api": 19,
+        "loadgen": 12,
+        "rivetEngine": 19,
+        "rustfs": 60
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 435,
+      "p50": 264.9,
+      "p99": 327.6,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 17,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 83,
+        "api": 36,
+        "loadgen": 21,
+        "rivetEngine": 34,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 858,
+      "p50": 271.7,
+      "p99": 350,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 25,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 121,
+        "api": 66,
+        "loadgen": 31,
+        "rivetEngine": 55,
+        "rustfs": 59
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 1646,
+      "p50": 285.5,
+      "p99": 412.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 43,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 188,
+        "api": 97,
+        "loadgen": 55,
+        "rivetEngine": 87,
+        "rustfs": 47
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 16,
+      "conc": 1024,
+      "opsPerSec": 1897,
+      "p50": 338.7,
+      "p99": 1371.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 30,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 233,
+        "api": 102,
+        "loadgen": 71,
+        "rivetEngine": 90,
+        "rustfs": 37
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 16,
+      "conc": 2048,
+      "opsPerSec": 2252,
+      "p50": 323,
+      "p99": 501.6,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 37,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 313,
+        "api": 159,
+        "loadgen": 124,
+        "rivetEngine": 141,
+        "rustfs": 47
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 290,
+      "p50": 101.7,
+      "p99": 188.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 39,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 60,
+        "api": 26,
+        "loadgen": 14,
+        "rivetEngine": 22,
+        "rustfs": 64
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 256,
+      "p50": 241.3,
+      "p99": 408.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 31,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 58,
+        "api": 24,
+        "loadgen": 14,
+        "rivetEngine": 20,
+        "rustfs": 56
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 479,
+      "p50": 247.2,
+      "p99": 329.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 42,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 90,
+        "api": 44,
+        "loadgen": 24,
+        "rivetEngine": 34,
+        "rustfs": 62
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 895,
+      "p50": 264,
+      "p99": 345.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 41,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 136,
+        "api": 67,
+        "loadgen": 44,
+        "rivetEngine": 56,
+        "rustfs": 56
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 1688,
+      "p50": 284.1,
+      "p99": 383.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 45,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 227,
+        "api": 113,
+        "loadgen": 56,
+        "rivetEngine": 98,
+        "rustfs": 60
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 1024,
+      "opsPerSec": 2141,
+      "p50": 326.3,
+      "p99": 489.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 29,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 305,
+        "api": 155,
+        "loadgen": 94,
+        "rivetEngine": 134,
+        "rustfs": 51
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 2048,
+      "opsPerSec": 2374,
+      "p50": 328.3,
+      "p99": 450.3,
+      "errors": 89,
+      "errs": {
+        "HTTP 500": 89
+      },
+      "hostCpuBusyPct": 31,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 323,
+        "api": 158,
+        "loadgen": 102,
+        "rivetEngine": 137,
+        "rustfs": 56
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "write",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 929,
+      "p50": 259.1,
+      "p99": 312.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 25,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 118,
+        "api": 63,
+        "loadgen": 34,
+        "rivetEngine": 57,
+        "rustfs": 61
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "read",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 4514,
+      "p50": 6.8,
+      "p99": 13.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 72,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 423,
+        "api": 217,
+        "loadgen": 88,
+        "rivetEngine": 230,
+        "rustfs": 11
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "read",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 5314,
+      "p50": 11.6,
+      "p99": 21.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 69,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 451,
+        "api": 247,
+        "loadgen": 95,
+        "rivetEngine": 263,
+        "rustfs": 30
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "read",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 5648,
+      "p50": 21.5,
+      "p99": 52.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 70,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 455,
+        "api": 232,
+        "loadgen": 94,
+        "rivetEngine": 265,
+        "rustfs": 26
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "read",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 5681,
+      "p50": 44,
+      "p99": 76.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 76,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 466,
+        "api": 235,
+        "loadgen": 106,
+        "rivetEngine": 265,
+        "rustfs": 14
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 2,
+      "workload": "read",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 5784,
+      "p50": 85.7,
+      "p99": 138,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 75,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 461,
+        "api": 222,
+        "loadgen": 103,
+        "rivetEngine": 260,
+        "rustfs": 25
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 1,
+      "conc": 32,
+      "opsPerSec": 442,
+      "p50": 71.5,
+      "p99": 93.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 16,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 108,
+        "api": 35,
+        "loadgen": 18,
+        "rivetEngine": 33,
+        "rustfs": 19
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 1,
+      "conc": 64,
+      "opsPerSec": 848,
+      "p50": 73.6,
+      "p99": 101.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 22,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 160,
+        "api": 59,
+        "loadgen": 28,
+        "rivetEngine": 52,
+        "rustfs": 17
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 1,
+      "conc": 128,
+      "opsPerSec": 1581,
+      "p50": 79.5,
+      "p99": 105,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 32,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 209,
+        "api": 89,
+        "loadgen": 44,
+        "rivetEngine": 82,
+        "rustfs": 17
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 1,
+      "conc": 256,
+      "opsPerSec": 2429,
+      "p50": 103.2,
+      "p99": 128.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 41,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 305,
+        "api": 125,
+        "loadgen": 79,
+        "rivetEngine": 116,
+        "rustfs": 14
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 1,
+      "conc": 512,
+      "opsPerSec": 3011,
+      "p50": 163.9,
+      "p99": 203,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 46,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 331,
+        "api": 144,
+        "loadgen": 79,
+        "rivetEngine": 140,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 1,
+      "conc": 1024,
+      "opsPerSec": 2617,
+      "p50": 248.4,
+      "p99": 2373.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 37,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 311,
+        "api": 115,
+        "loadgen": 73,
+        "rivetEngine": 110,
+        "rustfs": 108
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 1,
+      "conc": 2048,
+      "opsPerSec": 2631,
+      "p50": 239.2,
+      "p99": 1348,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 25,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 329,
+        "api": 131,
+        "loadgen": 103,
+        "rivetEngine": 140,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 4,
+      "conc": 32,
+      "opsPerSec": 414,
+      "p50": 70.5,
+      "p99": 118.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 23,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 80,
+        "api": 32,
+        "loadgen": 18,
+        "rivetEngine": 28,
+        "rustfs": 48
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 4,
+      "conc": 64,
+      "opsPerSec": 759,
+      "p50": 77.8,
+      "p99": 127.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 34,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 120,
+        "api": 55,
+        "loadgen": 26,
+        "rivetEngine": 45,
+        "rustfs": 48
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 4,
+      "conc": 128,
+      "opsPerSec": 1423,
+      "p50": 84.8,
+      "p99": 125.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 35,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 208,
+        "api": 87,
+        "loadgen": 48,
+        "rivetEngine": 78,
+        "rustfs": 46
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 4,
+      "conc": 256,
+      "opsPerSec": 2102,
+      "p50": 115.6,
+      "p99": 179.6,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 52,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 268,
+        "api": 132,
+        "loadgen": 67,
+        "rivetEngine": 107,
+        "rustfs": 35
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 4,
+      "conc": 512,
+      "opsPerSec": 2806,
+      "p50": 176.2,
+      "p99": 268.3,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 75,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 287,
+        "api": 155,
+        "loadgen": 98,
+        "rivetEngine": 133,
+        "rustfs": 26
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 4,
+      "conc": 1024,
+      "opsPerSec": 3016,
+      "p50": 292.7,
+      "p99": 987.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 61,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 314,
+        "api": 175,
+        "loadgen": 99,
+        "rivetEngine": 149,
+        "rustfs": 20
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 4,
+      "conc": 2048,
+      "opsPerSec": 2511,
+      "p50": 304.1,
+      "p99": 1230.3,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 53,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 276,
+        "api": 154,
+        "loadgen": 106,
+        "rivetEngine": 147,
+        "rustfs": 20
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 259,
+      "p50": 119.2,
+      "p99": 153.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 41,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 71,
+        "api": 31,
+        "loadgen": 13,
+        "rivetEngine": 21,
+        "rustfs": 63
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 235,
+      "p50": 249.4,
+      "p99": 341,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 33,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 57,
+        "api": 19,
+        "loadgen": 11,
+        "rivetEngine": 17,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 469,
+      "p50": 256.7,
+      "p99": 334.6,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 37,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 92,
+        "api": 42,
+        "loadgen": 23,
+        "rivetEngine": 33,
+        "rustfs": 59
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 808,
+      "p50": 283.6,
+      "p99": 424.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 24,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 139,
+        "api": 62,
+        "loadgen": 37,
+        "rivetEngine": 56,
+        "rustfs": 53
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 1642,
+      "p50": 287,
+      "p99": 400,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 36,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 208,
+        "api": 103,
+        "loadgen": 59,
+        "rivetEngine": 90,
+        "rustfs": 57
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 16,
+      "conc": 1024,
+      "opsPerSec": 2344,
+      "p50": 305,
+      "p99": 394,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 29,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 278,
+        "api": 129,
+        "loadgen": 88,
+        "rivetEngine": 122,
+        "rustfs": 51
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 16,
+      "conc": 2048,
+      "opsPerSec": 2456,
+      "p50": 308.5,
+      "p99": 403.6,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 33,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 309,
+        "api": 145,
+        "loadgen": 107,
+        "rivetEngine": 137,
+        "rustfs": 52
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 254,
+      "p50": 120.5,
+      "p99": 168.6,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 14,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 58,
+        "api": 25,
+        "loadgen": 16,
+        "rivetEngine": 22,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 216,
+      "p50": 278.3,
+      "p99": 336.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 14,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 61,
+        "api": 23,
+        "loadgen": 12,
+        "rivetEngine": 20,
+        "rustfs": 60
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 437,
+      "p50": 261.4,
+      "p99": 494.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 20,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 95,
+        "api": 40,
+        "loadgen": 20,
+        "rivetEngine": 35,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 893,
+      "p50": 266.2,
+      "p99": 322.3,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 26,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 138,
+        "api": 61,
+        "loadgen": 33,
+        "rivetEngine": 54,
+        "rustfs": 62
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 1614,
+      "p50": 287.1,
+      "p99": 464.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 37,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 218,
+        "api": 104,
+        "loadgen": 57,
+        "rivetEngine": 95,
+        "rustfs": 50
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 1024,
+      "opsPerSec": 1409,
+      "p50": 428.5,
+      "p99": 796.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 35,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 223,
+        "api": 120,
+        "loadgen": 87,
+        "rivetEngine": 77,
+        "rustfs": 45
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 2048,
+      "opsPerSec": 2117,
+      "p50": 343.8,
+      "p99": 435.8,
+      "errors": 271,
+      "errs": {
+        "HTTP 500": 271
+      },
+      "hostCpuBusyPct": 43,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 305,
+        "api": 148,
+        "loadgen": 118,
+        "rivetEngine": 131,
+        "rustfs": 52
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "write",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 838,
+      "p50": 282.6,
+      "p99": 366,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 25,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 132,
+        "api": 64,
+        "loadgen": 35,
+        "rivetEngine": 55,
+        "rustfs": 56
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "read",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 5125,
+      "p50": 5.9,
+      "p99": 12.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 79,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 576,
+        "api": 249,
+        "loadgen": 101,
+        "rivetEngine": 262,
+        "rustfs": 12
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "read",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 5646,
+      "p50": 10.6,
+      "p99": 24.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 82,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 590,
+        "api": 281,
+        "loadgen": 103,
+        "rivetEngine": 297,
+        "rustfs": 28
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "read",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 5951,
+      "p50": 20.5,
+      "p99": 41.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 83,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 530,
+        "api": 240,
+        "loadgen": 104,
+        "rivetEngine": 267,
+        "rustfs": 28
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "read",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 6061,
+      "p50": 41.1,
+      "p99": 72,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 76,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 520,
+        "api": 249,
+        "loadgen": 114,
+        "rivetEngine": 295,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 4,
+      "workload": "read",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 6241,
+      "p50": 79.4,
+      "p99": 132.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 78,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 513,
+        "api": 243,
+        "loadgen": 121,
+        "rivetEngine": 316,
+        "rustfs": 10
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 1,
+      "conc": 32,
+      "opsPerSec": 345,
+      "p50": 89.7,
+      "p99": 129.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 18,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 72,
+        "api": 29,
+        "loadgen": 15,
+        "rivetEngine": 26,
+        "rustfs": 13
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 1,
+      "conc": 64,
+      "opsPerSec": 740,
+      "p50": 86.1,
+      "p99": 111.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 23,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 103,
+        "api": 45,
+        "loadgen": 23,
+        "rivetEngine": 39,
+        "rustfs": 14
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 1,
+      "conc": 128,
+      "opsPerSec": 1446,
+      "p50": 83.6,
+      "p99": 140.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 35,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 189,
+        "api": 83,
+        "loadgen": 40,
+        "rivetEngine": 74,
+        "rustfs": 15
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 1,
+      "conc": 256,
+      "opsPerSec": 2295,
+      "p50": 108.2,
+      "p99": 148.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 42,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 285,
+        "api": 128,
+        "loadgen": 78,
+        "rivetEngine": 119,
+        "rustfs": 13
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 1,
+      "conc": 512,
+      "opsPerSec": 2760,
+      "p50": 177.8,
+      "p99": 244.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 49,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 301,
+        "api": 157,
+        "loadgen": 97,
+        "rivetEngine": 138,
+        "rustfs": 11
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 1,
+      "conc": 1024,
+      "opsPerSec": 2794,
+      "p50": 243.7,
+      "p99": 359.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 32,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 328,
+        "api": 158,
+        "loadgen": 97,
+        "rivetEngine": 152,
+        "rustfs": 9
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 1,
+      "conc": 2048,
+      "opsPerSec": 2515,
+      "p50": 242.2,
+      "p99": 366.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 32,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 254,
+        "api": 167,
+        "loadgen": 111,
+        "rivetEngine": 136,
+        "rustfs": 9
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 4,
+      "conc": 32,
+      "opsPerSec": 383,
+      "p50": 77.6,
+      "p99": 129.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 18,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 92,
+        "api": 31,
+        "loadgen": 19,
+        "rivetEngine": 31,
+        "rustfs": 51
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 4,
+      "conc": 64,
+      "opsPerSec": 774,
+      "p50": 76.1,
+      "p99": 124,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 25,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 148,
+        "api": 52,
+        "loadgen": 29,
+        "rivetEngine": 48,
+        "rustfs": 53
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 4,
+      "conc": 128,
+      "opsPerSec": 1419,
+      "p50": 82.1,
+      "p99": 140.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 38,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 241,
+        "api": 80,
+        "loadgen": 44,
+        "rivetEngine": 75,
+        "rustfs": 46
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 4,
+      "conc": 256,
+      "opsPerSec": 1979,
+      "p50": 130.7,
+      "p99": 167.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 48,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 280,
+        "api": 111,
+        "loadgen": 59,
+        "rivetEngine": 99,
+        "rustfs": 32
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 4,
+      "conc": 512,
+      "opsPerSec": 3030,
+      "p50": 160.8,
+      "p99": 221,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 66,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 392,
+        "api": 174,
+        "loadgen": 95,
+        "rivetEngine": 155,
+        "rustfs": 31
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 4,
+      "conc": 1024,
+      "opsPerSec": 3378,
+      "p50": 201.3,
+      "p99": 308.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 45,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 386,
+        "api": 195,
+        "loadgen": 100,
+        "rivetEngine": 168,
+        "rustfs": 27
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 4,
+      "conc": 2048,
+      "opsPerSec": 2907,
+      "p50": 259.9,
+      "p99": 1330.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 38,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 327,
+        "api": 194,
+        "loadgen": 112,
+        "rivetEngine": 155,
+        "rustfs": 25
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 287,
+      "p50": 106.3,
+      "p99": 151.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 19,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 93,
+        "api": 38,
+        "loadgen": 12,
+        "rivetEngine": 24,
+        "rustfs": 63
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 194,
+      "p50": 278.1,
+      "p99": 503.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 19,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 81,
+        "api": 21,
+        "loadgen": 13,
+        "rivetEngine": 20,
+        "rustfs": 56
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 421,
+      "p50": 278,
+      "p99": 343,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 22,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 103,
+        "api": 33,
+        "loadgen": 20,
+        "rivetEngine": 32,
+        "rustfs": 60
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 875,
+      "p50": 276.5,
+      "p99": 351.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 30,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 155,
+        "api": 61,
+        "loadgen": 37,
+        "rivetEngine": 52,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 1541,
+      "p50": 288.3,
+      "p99": 407.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 40,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 220,
+        "api": 91,
+        "loadgen": 56,
+        "rivetEngine": 84,
+        "rustfs": 55
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 16,
+      "conc": 1024,
+      "opsPerSec": 2232,
+      "p50": 304.4,
+      "p99": 418.3,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 32,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 366,
+        "api": 151,
+        "loadgen": 112,
+        "rivetEngine": 142,
+        "rustfs": 52
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 16,
+      "conc": 2048,
+      "opsPerSec": 2335,
+      "p50": 320.8,
+      "p99": 398.6,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 42,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 347,
+        "api": 146,
+        "loadgen": 117,
+        "rivetEngine": 138,
+        "rustfs": 51
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 273,
+      "p50": 109,
+      "p99": 204.9,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 18,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 71,
+        "api": 22,
+        "loadgen": 13,
+        "rivetEngine": 24,
+        "rustfs": 61
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 249,
+      "p50": 244.6,
+      "p99": 306.2,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 24,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 72,
+        "api": 24,
+        "loadgen": 13,
+        "rivetEngine": 22,
+        "rustfs": 61
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 452,
+      "p50": 243.4,
+      "p99": 470.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 41,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 108,
+        "api": 50,
+        "loadgen": 27,
+        "rivetEngine": 38,
+        "rustfs": 64
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 883,
+      "p50": 268.3,
+      "p99": 348.5,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 52,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 163,
+        "api": 75,
+        "loadgen": 44,
+        "rivetEngine": 62,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 1287,
+      "p50": 354.7,
+      "p99": 444.6,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 63,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 238,
+        "api": 101,
+        "loadgen": 74,
+        "rivetEngine": 82,
+        "rustfs": 49
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 1024,
+      "opsPerSec": 1586,
+      "p50": 404.9,
+      "p99": 604,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 53,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 259,
+        "api": 125,
+        "loadgen": 84,
+        "rivetEngine": 96,
+        "rustfs": 55
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "batch",
+      "shards": 16,
+      "conc": 2048,
+      "opsPerSec": 1800,
+      "p50": 368.9,
+      "p99": 490.9,
+      "errors": 146,
+      "errs": {
+        "HTTP 500": 146
+      },
+      "hostCpuBusyPct": 42,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 299,
+        "api": 144,
+        "loadgen": 114,
+        "rivetEngine": 117,
+        "rustfs": 50
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "write",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 893,
+      "p50": 263.7,
+      "p99": 330.7,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 33,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 143,
+        "api": 60,
+        "loadgen": 36,
+        "rivetEngine": 56,
+        "rustfs": 58
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "read",
+      "shards": 16,
+      "conc": 32,
+      "opsPerSec": 4510,
+      "p50": 6.7,
+      "p99": 14.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 84,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 661,
+        "api": 227,
+        "loadgen": 93,
+        "rivetEngine": 231,
+        "rustfs": 11
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "read",
+      "shards": 16,
+      "conc": 64,
+      "opsPerSec": 5265,
+      "p50": 11.6,
+      "p99": 22.1,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 85,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 623,
+        "api": 235,
+        "loadgen": 97,
+        "rivetEngine": 250,
+        "rustfs": 24
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "read",
+      "shards": 16,
+      "conc": 128,
+      "opsPerSec": 6014,
+      "p50": 20.4,
+      "p99": 35.8,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 85,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 640,
+        "api": 259,
+        "loadgen": 108,
+        "rivetEngine": 285,
+        "rustfs": 36
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "read",
+      "shards": 16,
+      "conc": 256,
+      "opsPerSec": 5576,
+      "p50": 44.4,
+      "p99": 65.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 78,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 521,
+        "api": 231,
+        "loadgen": 111,
+        "rivetEngine": 260,
+        "rustfs": 29
+      }
+    },
+    {
+      "storage": "disk",
+      "nodes": 8,
+      "workload": "read",
+      "shards": 16,
+      "conc": 512,
+      "opsPerSec": 5687,
+      "p50": 85.9,
+      "p99": 135.4,
+      "errors": 0,
+      "errs": {},
+      "hostCpuBusyPct": 82,
+      "cpuPctOfOneCore": {
+        "rivetNodes": 531,
+        "api": 244,
+        "loadgen": 111,
+        "rivetEngine": 257,
+        "rustfs": 25
+      }
+    }
+  ]
+}
