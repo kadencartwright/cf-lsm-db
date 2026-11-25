@@ -130,3 +130,39 @@ describe("Rust→wasm Parquet writer edge cases (regression: zero-length string 
     expect(wp.poisoned).toBeNull();
   }));
 });
+
+describe("IcebergAppender.overwrite (projections rebuilt from a system of record)", () => {
+  it.live("first commit on an empty table, shrinking a partition, removal-only, and a no-op", () =>
+    Effect.gen(function* () {
+      const store = memStore();
+      const cat = new IcebergCatalog(store, { warehouse: "s3://wh", keyFor: (u) => u.replace("s3://wh/", "") });
+      const client = yield* catalogClient(cat);
+      yield* client.ensureNamespace("p");
+      yield* client.createTable("p", { name: "t", schema: METRICS_SCHEMA, "partition-spec": METRICS_SPEC });
+      const app = new IcebergAppender(store, (u) => u.replace("s3://wh/", ""), client, "p", "t");
+      const rows = (n: number, seed: number) => metricColumns([...metrics(n, seed, 3)].map((e, i) => ({ ...e, _shard: 0, _seq: i + 1 })));
+      const live = () => Effect.flatMap(app.catalogTable(), (t) => app.liveFiles(t!.metadata));
+      const first = yield* app.overwrite([], rows(300, 1), { snapshotProperties: { "wh.as_of_seq": "1" } });
+      expect(first).toMatchObject({ status: "committed", rows: 300, removed: 0 });
+      const f1 = yield* live();
+      // Replace everything with fewer rows (row count may change).
+      const second = yield* app.overwrite(f1.map((f) => f.path), rows(120, 2));
+      expect(second).toMatchObject({ status: "committed", rows: 120, removed: f1.length });
+      const f2 = yield* live();
+      expect(f2.reduce((a, f) => a + f.records, 0)).toBe(120);
+      // Removal only: the table becomes empty.
+      const third = yield* app.overwrite(f2.map((f) => f.path), rows(0, 3));
+      expect(third).toMatchObject({ status: "committed", rows: 0, removed: f2.length });
+      expect(yield* live()).toEqual([]);
+      const md = (yield* app.catalogTable())!.metadata;
+      expect(md.snapshots.at(-1).summary).toMatchObject({ operation: "overwrite", "total-records": "0" });
+      expect(md.snapshots[0].summary["wh.as_of_seq"]).toBe("1");
+      // Nothing to remove, nothing to add: no commit.
+      expect((yield* app.overwrite([], rows(0, 4))).status).toBe("already-committed");
+      expect((yield* app.catalogTable())!.metadata.snapshots.length).toBe(3);
+      // No unreferenced manifests left behind by the empty overwrites.
+      const manifests = [...store.objects.keys()].filter((k) => k.endsWith("-m0.avro"));
+      expect(manifests.length).toBe(2); // the two non-empty overwrites' manifests
+    }),
+  );
+});

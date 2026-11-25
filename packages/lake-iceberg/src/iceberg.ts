@@ -455,8 +455,9 @@ export class IcebergAppender {
   rewrite(
     removePaths: string[],
     input: Record<string, CellValue[]> | { prebuilt: ComputeDataFile[]; partition: Record<string, unknown> },
-    o: Omit<AppendOptions, "snapshotProperties"> = {},
+    o: Omit<AppendOptions, "snapshotProperties"> & { mode?: "replace" | "overwrite"; snapshotProperties?: Record<string, string> } = {},
   ): Effect.Effect<AppendResult & { removed: number }, LakeIoError> {
+    const overwrite = o.mode === "overwrite";
     return Effect.gen({ self: this }, function* () {
       const t0 = Date.now();
       let md = (yield* this.catalog.loadTable(this.ns, this.table))!.metadata;
@@ -464,11 +465,11 @@ export class IcebergAppender {
       const created: string[] = [w.manifestPath, ...w.entries.map((e) => e.data_file.file_path)];
       const remove = new Set(removePaths);
       for (let attempt = 1; attempt <= (o.maxAttempts ?? 10); attempt++) {
-        const parentId = md["current-snapshot-id"];
-        const parent = md.snapshots.find((x: Json) => x["snapshot-id"] === parentId);
+        const parentId = md["current-snapshot-id"] ?? null;
+        const parent = parentId === null ? null : md.snapshots.find((x: Json) => x["snapshot-id"] === parentId);
         const seq = md["last-sequence-number"] + 1;
         const snapshotId = Math.floor(Math.random() * 2 ** 52) + 1;
-        const ml = yield* readAvroFile((yield* this.store.get(this.keyFor(parent["manifest-list"])))!);
+        const ml = parent?.["manifest-list"] ? yield* readAvroFile((yield* this.store.get(this.keyFor(parent["manifest-list"])))!) : { schema: null, meta: {}, records: [] as Json[] };
         const listEntries: Json[] = [];
         let found = 0;
         let removedRows = 0;
@@ -540,21 +541,29 @@ export class IcebergAppender {
           added_files_count: w.entries.length, existing_files_count: 0, deleted_files_count: 0,
           added_rows_count: w.rowsAdded, existing_rows_count: 0, deleted_rows_count: 0, partitions: w.pSummary, key_metadata: null,
         };
+        if (overwrite && !w.entries.length && !remove.size) {
+          yield* this.cleanup([w.manifestPath]); // the empty manifest is never referenced
+          return { status: "already-committed", snapshotId: parentId === null ? null : String(parentId), files: 0, rows: 0, bytes: 0, attempts: attempt, ms: Date.now() - t0, removed: 0 } as const;
+        }
         const listPath = `${md.location}/metadata/snap-${snapshotId}-r${attempt}-${crypto.randomUUID()}.avro`;
-        yield* this.store.put(this.keyFor(listPath), writeAvroFile(MANIFEST_FILE_SCHEMA, [ours, ...listEntries], { "snapshot-id": String(snapshotId), "parent-snapshot-id": String(parentId), "sequence-number": String(seq), "format-version": "2" }));
+        // An overwrite that only removes files adds no manifest of its own.
+        const list = w.entries.length ? [ours, ...listEntries] : listEntries;
+        if (!w.entries.length && attempt === 1) yield* this.cleanup([w.manifestPath]);
+        yield* this.store.put(this.keyFor(listPath), writeAvroFile(MANIFEST_FILE_SCHEMA, list, { "snapshot-id": String(snapshotId), "parent-snapshot-id": String(parentId ?? "null"), "sequence-number": String(seq), "format-version": "2" }));
         created.push(listPath);
-        const ps = parent.summary ?? {};
+        const ps = parent?.summary ?? {};
         const tot = (k: string, d: number) => String(Number(ps[k] ?? 0) + d);
         const snapshot = {
-          "snapshot-id": snapshotId, "parent-snapshot-id": parentId, "sequence-number": seq, "timestamp-ms": Date.now(), "manifest-list": listPath, "schema-id": w.schema["schema-id"],
+          "snapshot-id": snapshotId, ...(parentId !== null ? { "parent-snapshot-id": parentId } : {}), "sequence-number": seq, "timestamp-ms": Date.now(), "manifest-list": listPath, "schema-id": w.schema["schema-id"],
           summary: {
-            operation: "replace", "added-data-files": String(w.entries.length), "deleted-data-files": String(remove.size), "added-records": String(w.rowsAdded), "deleted-records": String(removedRows),
+            ...(o.snapshotProperties ?? {}),
+            operation: overwrite ? "overwrite" : "replace", "added-data-files": String(w.entries.length), "deleted-data-files": String(remove.size), "added-records": String(w.rowsAdded), "deleted-records": String(removedRows),
             "added-files-size": String(w.bytesTotal), "removed-files-size": String(removedBytes), "total-data-files": tot("total-data-files", w.entries.length - remove.size),
             "total-records": tot("total-records", w.rowsAdded - removedRows), "total-files-size": tot("total-files-size", w.bytesTotal - removedBytes),
             "total-delete-files": "0", "total-position-deletes": "0", "total-equality-deletes": "0",
           },
         };
-        if (w.rowsAdded !== removedRows) {
+        if (!overwrite && w.rowsAdded !== removedRows) {
           yield* this.cleanup(created);
           return yield* new LakeError({ message: `rewrite would change the row count (${removedRows} → ${w.rowsAdded}); refusing` });
         }
@@ -569,6 +578,16 @@ export class IcebergAppender {
       }
       return yield* new LakeError({ message: "rewrite gave up after conflicting attempts" });
     });
+  }
+
+  /**
+   * Atomically replace `removePaths` with `columns` (an Iceberg `overwrite`):
+   * the row count may change, `columns` may be empty (removal only), and the
+   * table may have no snapshot yet. Used for projections that rebuild a
+   * partition from a system of record. Same fencing and retries as `rewrite`.
+   */
+  overwrite(removePaths: string[], columns: Record<string, CellValue[]>, o: Omit<AppendOptions, "snapshotProperties"> & { snapshotProperties?: Record<string, string> } = {}) {
+    return this.rewrite(removePaths, columns, { ...o, mode: "overwrite" });
   }
 
   /** Files of a losing attempt were never referenced by a committed snapshot: delete them. */

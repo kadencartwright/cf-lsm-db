@@ -1,7 +1,7 @@
 /**
  * Module-boundary check (run by `pnpm test` / `pnpm check:boundaries`).
  *
- * Dependency direction:  apps/product-analytics-poc → packages/lake-iceberg → packages/lsm-r2-db
+ * Dependency direction:  apps/product-analytics-poc, apps/warehouse-sources → packages/lake-iceberg → packages/lsm-r2-db
  *                        hosts/rivet → packages/lsm-r2-db
  * Rules:
  *  1. lsm-r2-db imports nothing outside itself (no lake, app, host, DuckDB, wasm),
@@ -24,6 +24,7 @@ const pkgs = {
   db: "packages/lsm-r2-db",
   lake: "packages/lake-iceberg",
   app: "apps/product-analytics-poc",
+  warehouse: "apps/warehouse-sources",
   rivet: "hosts/rivet",
 } as const;
 
@@ -79,7 +80,8 @@ export const checkBoundaries = (root: string): Effect.Effect<Violation[], never,
           if (pkg.startsWith("@slate/")) out.push({ file: rel, rule: "db-imports-upper-layer", detail: spec });
           if (/duckdb|parquet|iceberg|avro|arrow/i.test(spec) || spec.endsWith(".wasm")) out.push({ file: rel, rule: "db-imports-analytics-dependency", detail: spec });
         }
-        if (name === "lake" && (pkg === "@slate/product-analytics-poc" || pkg === "@slate/lsm-r2-db-rivet-host")) out.push({ file: rel, rule: "lake-imports-app", detail: spec });
+        if (name === "lake" && (pkg === "@slate/product-analytics-poc" || pkg === "@slate/warehouse-sources" || pkg === "@slate/lsm-r2-db-rivet-host")) out.push({ file: rel, rule: "lake-imports-app", detail: spec });
+        if ((name === "app" && pkg === "@slate/warehouse-sources") || (name === "warehouse" && pkg === "@slate/product-analytics-poc")) out.push({ file: rel, rule: "app-imports-app", detail: spec });
         if (name === "rivet" && (pkg === "@slate/lake-iceberg" || pkg === "@slate/product-analytics-poc")) out.push({ file: rel, rule: "host-imports-app", detail: spec });
       }
       if (name === "db") {
