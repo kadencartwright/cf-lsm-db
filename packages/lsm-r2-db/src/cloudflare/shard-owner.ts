@@ -125,7 +125,7 @@ export class ShardOwner extends DurableObject<Env> {
             config,
             clock: self.now,
             checkpointHints: hint ? [hint] : [],
-            ...(tier ? { tiers: { local: tier, syncProbe: tier.cfg.syncProbe } } : {}),
+            ...(tier ? { tiers: { local: tier, syncProbe: tier.cfg.syncProbe, admission: tier.cfg.admission }, onObjectsDeleted: (ks: readonly string[]) => tier.forget(ks) } : {}),
             onCheckpoint: (gen) => self.setMeta("checkpointGen", String(gen)),
             onDue: (at) => self.scheduleAt(at),
             dispatch: (msg) =>
@@ -355,7 +355,7 @@ export class ShardOwner extends DurableObject<Env> {
           return { flushed: n, rangeCache: this.tier?.report() ?? null };
         }
         if (o.corrupt) {
-          this.ctx.storage.sql.exec("UPDATE range_cache SET b = randomblob(length(b))");
+          this.tier?.corruptAll();
           return { flushed: 0, rangeCache: this.tier?.report() ?? null };
         }
         yield* this.retire();
@@ -368,8 +368,9 @@ export class ShardOwner extends DurableObject<Env> {
         }
         const tier = this.rangeTier();
         if (o.wipe) {
-          if (tier) tier.wipe();
-          else if (this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) AS n FROM sqlite_master WHERE name = 'range_cache'").one().n > 0) this.ctx.storage.sql.exec("DELETE FROM range_cache");
+          // Every cache table (any schema), whether or not a tier is configured now.
+          for (const t of this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE 'range_cache%' OR name LIKE 'range_objects%')").toArray()) this.ctx.storage.sql.exec(`DELETE FROM ${t.name}`);
+          tier?.wipe();
         }
         return { flushed: 0, rangeCache: tier?.report() ?? null };
       }),

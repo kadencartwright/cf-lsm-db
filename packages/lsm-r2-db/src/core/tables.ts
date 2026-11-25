@@ -5,7 +5,7 @@ import { Corruption, MissingObject, type StorageError } from "./errors.ts";
 import { decodeWal } from "./log.ts";
 import { concat, type Pull } from "./pull.ts";
 import { compareVersion, decodeBlock, SstTail, type SstRef } from "./sst.ts";
-import { emptyTierStats, type ImmutableRange, type LocalRangeTier, rangeId, type RangeSource, type ReadIntent, storeSource, type SyncProbe, type TableTiers, type TierStats } from "./ranges.ts";
+import { type AdmissionConfig, defaultAdmission, emptyTierStats, type ImmutableRange, type LocalRangeTier, rangeId, type RangeSource, type ReadIntent, SeenSet, storeSource, type SyncProbe, type TableTiers, type TierStats } from "./ranges.ts";
 import type { ObjectStoreShape } from "./store.ts";
 import type { Version } from "./types.ts";
 
@@ -19,13 +19,22 @@ export type ReadError = StorageError | MissingObject | Corruption;
 export const decode = <A>(f: () => A): Effect.Effect<A, Corruption> =>
   Effect.try({ try: f, catch: (e) => (e instanceof CorruptionError ? new Corruption({ message: e.message }) : new Corruption({ message: String(e) })) });
 
+/** A RAM cache entry. `hits` counts RAM hits; `raw`/`admitted` serve late admission (meta-repeat). */
+export interface CacheEntry {
+  v: unknown;
+  w: number;
+  hits: number;
+  raw?: Uint8Array;
+  admitted?: boolean;
+}
+
 /**
  * Byte-weighted LRU keyed by immutable object identity + byte range. Objects
  * are never rewritten under the same key, so entries never need invalidation;
  * the cache can be dropped at any time.
  */
 export class RangeCache {
-  private map = new Map<string, { v: unknown; w: number }>();
+  private map = new Map<string, CacheEntry>();
   private used = 0;
   hits = 0;
   misses = 0;
@@ -41,20 +50,35 @@ export class RangeCache {
     this.map.set(k, e);
     return e.v as T;
   }
-  set(k: string, v: unknown, w: number) {
-    if (w > this.capacity) return;
+  /** Like `get`, returning the entry and counting the hit on it. */
+  entry(k: string): CacheEntry | undefined {
+    const e = this.map.get(k);
+    if (!e) {
+      this.misses++;
+      return undefined;
+    }
+    this.hits++;
+    e.hits++;
+    this.map.delete(k);
+    this.map.set(k, e);
+    return e;
+  }
+  set(k: string, v: unknown, w: number, extra?: { raw?: Uint8Array; admitted?: boolean }): CacheEntry | undefined {
+    if (w > this.capacity) return undefined;
     const old = this.map.get(k);
     if (old) {
       this.used -= old.w;
       this.map.delete(k);
     }
-    this.map.set(k, { v, w });
+    const e: CacheEntry = { v, w, hits: 0, ...extra };
+    this.map.set(k, e);
     this.used += w;
-    for (const [key, e] of this.map) {
+    for (const [key, x] of this.map) {
       if (this.used <= this.capacity) break;
       this.map.delete(key);
-      this.used -= e.w;
+      this.used -= x.w;
     }
+    return e;
   }
   clear() {
     this.map.clear();
@@ -86,10 +110,13 @@ const blockWeight = (b: Uint8Array, vs: Version[]) => b.length + vs.length * 48;
 
 /** Decoded WAL entries. */
 export type WalEntries = ReturnType<typeof decodeWal>;
+type Kind = "tail" | "block" | "wal";
+const kindOf = (r: ImmutableRange): Kind => (r.kind === "span" ? "block" : r.kind);
 
 /**
  * Reads SST tails/blocks and WAL objects: decoded RAM cache, then the optional
- * local tier, then the range source. RAM keys and the RAM fast path are as before.
+ * local tier, then the range source. Without a local tier the RAM path is
+ * exactly as before (no hit counting, no admission work).
  */
 export class TableReader {
   /** Single-flight: concurrent misses on the same immutable range share one probe and one GET. */
@@ -98,8 +125,14 @@ export class TableReader {
   private readonly local: LocalRangeTier | undefined;
   private readonly syncProbe: SyncProbe;
   private readonly probeMemo: boolean;
+  private readonly admission: AdmissionConfig;
+  private readonly seen: SeenSet | null;
+  private readonly lateAdmit: boolean;
+  readonly shortScanBlocks: number;
   /** Ranges the sync path just missed locally (bounded; consumed by the async path). */
   private readonly syncMissed = new Set<string>();
+  /** Ranges dropped as corrupt, awaiting their re-read (bounded). */
+  private readonly repairs = new Set<string>();
   stats: TierStats = emptyTierStats();
   constructor(
     store: ObjectStoreShape,
@@ -110,6 +143,11 @@ export class TableReader {
     this.local = tiers.local;
     this.syncProbe = tiers.local ? (tiers.syncProbe ?? "none") : "none";
     this.probeMemo = tiers.probeMemo ?? true;
+    this.admission = { ...defaultAdmission, ...tiers.admission };
+    this.admission.repeat = Math.max(2, this.admission.repeat);
+    this.seen = tiers.local && this.admission.policy !== "all" ? new SeenSet(this.admission.seenEntries) : null;
+    this.lateAdmit = !!tiers.local && this.admission.policy === "meta-repeat";
+    this.shortScanBlocks = tiers.shortScanBlocks ?? 4;
   }
 
   private once<A>(ck: string, f: Effect.Effect<A, ReadError>): Effect.Effect<A, ReadError> {
@@ -129,13 +167,40 @@ export class TableReader {
     });
   }
 
+  // ---- RAM (hit counting and late admission only with a local tier) ----
+
+  private ram<T>(ck: string, kind: Kind): T | undefined {
+    if (!this.local) return this.cache.get<T>(ck);
+    const e = this.cache.entry(ck);
+    if (!e) return undefined;
+    this.stats.byKind[kind].ram++;
+    return e.v as T;
+  }
+
+  private ramBlock(ck: string, ref: SstRef, ie: { offset: number; length: number }, intent: ReadIntent): Version[] | undefined {
+    if (!this.local) return this.cache.get<Version[]>(ck);
+    const e = this.cache.entry(ck);
+    if (!e) return undefined;
+    this.stats.byKind.block.ram++;
+    // meta-repeat: the repeat-th logical access offers the bytes RAM already holds (no refetch, no re-encoding).
+    if (this.lateAdmit && !e.admitted && e.raw && e.hits + 1 >= this.admission.repeat && (intent === "point" || intent === "scan")) {
+      const r = blockRange(ref, ie, intent);
+      e.admitted = this.offer(rangeId(r), e.raw, r);
+      if (e.admitted) this.stats.lateOffers++;
+      e.raw = undefined;
+    }
+    return e.v as Version[];
+  }
+
   // ---- local tier (never fails a read) ----
 
-  private probeSync(id: string): Uint8Array | undefined {
+  private probeSync(id: string, kind: Kind): Uint8Array | undefined {
     try {
       const b = this.local!.getSync(id);
-      if (b) this.stats.syncLocalHits++;
-      else {
+      if (b) {
+        this.stats.syncLocalHits++;
+        this.stats.byKind[kind].local++;
+      } else {
         this.stats.syncLocalMisses++;
         if (this.syncMissed.size >= 4096) this.syncMissed.clear();
         this.syncMissed.add(id);
@@ -147,7 +212,7 @@ export class TableReader {
     }
   }
 
-  private probe(id: string): Uint8Array | undefined {
+  private probe(id: string, kind: Kind): Uint8Array | undefined {
     if (!this.local) return undefined;
     if (this.syncMissed.delete(id)) {
       if (this.probeMemo) {
@@ -158,7 +223,10 @@ export class TableReader {
     }
     try {
       const b = this.local.getSync(id);
-      b ? this.stats.localHits++ : this.stats.localMisses++;
+      if (b) {
+        this.stats.localHits++;
+        this.stats.byKind[kind].local++;
+      } else this.stats.localMisses++;
       return b;
     } catch {
       this.stats.localErrors++;
@@ -168,6 +236,8 @@ export class TableReader {
 
   private corrupt(id: string) {
     this.stats.localCorrupt++;
+    if (this.repairs.size >= 4096) this.repairs.clear();
+    this.repairs.add(id);
     try {
       this.local!.drop(id);
     } catch {
@@ -175,37 +245,64 @@ export class TableReader {
     }
   }
 
-  private offer(id: string, b: Uint8Array, r: ImmutableRange) {
-    if (!this.local || r.intent === "compaction") return;
+  private offer(id: string, b: Uint8Array, r: ImmutableRange): boolean {
     try {
-      this.local.offer(id, b, r);
+      this.local!.offer(id, b, r);
       this.stats.offers++;
+      this.stats.byKind[kindOf(r)].offers++;
+      return true;
     } catch {
       this.stats.localErrors++;
+      return false;
     }
   }
 
-  /** RAM miss: local tier (verified), else the source; cache the decoded value and offer the verified bytes. */
-  private load<A>(ck: string, r: ImmutableRange, parse: (b: Uint8Array) => Effect.Effect<A, ReadError>, weight: (b: Uint8Array, a: A) => number): Effect.Effect<A, ReadError> {
+  /** Admission at a source read: offer now, and/or keep the raw bytes in RAM for a later offer. */
+  private admit(id: string, r: ImmutableRange): { now: boolean; keepRaw: boolean } {
+    const a = this.admission;
+    if (r.intent !== "point" && r.intent !== "scan") return { now: false, keepRaw: false };
+    if (r.kind === "wal") return { now: a.wal, keepRaw: false };
+    if (r.kind === "tail") return { now: a.policy === "second-fetch" ? this.seen!.seen(id) : true, keepRaw: false };
+    if (a.policy === "all") return { now: true, keepRaw: false };
+    const again = this.seen!.seen(id);
+    return { now: again, keepRaw: !again && a.policy === "meta-repeat" };
+  }
+
+  /**
+   * RAM miss: local tier (verified), else the source; cache the decoded value
+   * (unless `fill` is false: bulk scans) and offer the verified bytes per the
+   * admission policy.
+   */
+  private load<A>(ck: string, r: ImmutableRange, parse: (b: Uint8Array) => Effect.Effect<A, ReadError>, weight: (b: Uint8Array, a: A) => number, fill = true): Effect.Effect<A, ReadError> {
     return this.once(
       ck,
       Effect.gen({ self: this }, function* () {
+        const kind = kindOf(r);
         const id = rangeId(r);
-        const lb = this.probe(id);
+        const lb = r.intent === "compaction" ? undefined : this.probe(id, kind);
         if (lb) {
           const x = yield* Effect.exit(parse(lb));
           if (x._tag === "Success") {
-            this.cache.set(ck, x.value, weight(lb, x.value));
+            if (fill) this.cache.set(ck, x.value, weight(lb, x.value), { admitted: true });
             return x.value;
           }
           this.corrupt(id);
         }
         this.stats.sourceGets++;
+        if (this.local) this.stats.byKind[kind].source++;
         const b = yield* this.source.get(r);
         if (!b) return yield* new MissingObject({ key: r.key });
         const a = yield* parse(b);
-        this.cache.set(ck, a, weight(b, a));
-        this.offer(id, b, r);
+        if (!fill) this.stats.bulkReads++;
+        if (!this.local) {
+          if (fill) this.cache.set(ck, a, weight(b, a));
+          return a;
+        }
+        // A range found corrupt locally was admitted before: re-offer the good bytes whatever the policy.
+        const d = this.repairs.delete(id) ? { now: true, keepRaw: false } : this.admit(id, r);
+        const admitted = d.now && this.offer(id, b, r);
+        if (!d.now) this.stats.notAdmitted++;
+        if (fill) this.cache.set(ck, a, weight(b, a), d.keepRaw ? { raw: b } : { admitted });
         return a;
       }),
     );
@@ -214,7 +311,7 @@ export class TableReader {
   tail(ref: SstRef, intent: ReadIntent = "point"): Effect.Effect<SstTail, ReadError> {
     return Effect.suspend(() => {
       const ck = tailKey(ref);
-      const hit = this.cache.get<SstTail>(ck);
+      const hit = this.ram<SstTail>(ck, "tail");
       if (hit) return Effect.succeed(hit);
       return this.load(ck, tailRange(ref, intent), (b) => decode(() => SstTail.decode(b, ref.tailOffset, ref.footerCrc)), tailWeight);
     });
@@ -224,9 +321,9 @@ export class TableReader {
     return Effect.suspend(() => {
       const e = tail.index[i]!;
       const ck = blockKey(ref, e);
-      const hit = this.cache.get<Version[]>(ck);
+      const hit = this.ramBlock(ck, ref, e, intent);
       if (hit) return Effect.succeed(hit);
-      return this.load(ck, blockRange(ref, e, intent), (b) => decode(() => decodeBlock(b)), blockWeight);
+      return this.load(ck, blockRange(ref, e, intent), (b) => decode(() => decodeBlock(b)), blockWeight, intent !== "bulk");
     });
   }
 
@@ -234,7 +331,7 @@ export class TableReader {
   wal(w: { key: string; sha256: string }): Effect.Effect<WalEntries, ReadError> {
     return Effect.suspend(() => {
       const ck = `wal:${w.key}#${w.sha256}`;
-      const hit = this.cache.get<WalEntries>(ck);
+      const hit = this.ram<WalEntries>(ck, "wal");
       if (hit) return Effect.succeed(hit);
       return this.load(
         ck,
@@ -253,21 +350,21 @@ export class TableReader {
 
   private syncTail(ref: SstRef, ck: string): SstTail | undefined {
     const id = rangeId(tailRange(ref, "point"));
-    const b = this.probeSync(id);
+    const b = this.probeSync(id, "tail");
     if (!b) return undefined;
     const t = trySync(() => SstTail.decode(b, ref.tailOffset, ref.footerCrc));
     if (!t.ok) return void this.corrupt(id);
-    this.cache.set(ck, t.value, tailWeight(b));
+    this.cache.set(ck, t.value, tailWeight(b), { admitted: true });
     return t.value;
   }
 
   private syncBlock(ref: SstRef, e: { offset: number; length: number }, ck: string): Version[] | undefined {
     const id = rangeId(blockRange(ref, e, "point"));
-    const b = this.probeSync(id);
+    const b = this.probeSync(id, "block");
     if (!b) return undefined;
     const vs = trySync(() => decodeBlock(b));
     if (!vs.ok) return void this.corrupt(id);
-    this.cache.set(ck, vs.value, blockWeight(b, vs.value));
+    this.cache.set(ck, vs.value, blockWeight(b, vs.value), { admitted: true });
     return vs.value;
   }
 
@@ -277,7 +374,7 @@ export class TableReader {
    */
   getCached(ref: SstRef, key: Uint8Array, atSeq: number): Version | undefined | typeof MISS {
     const tck = tailKey(ref);
-    let tail = this.cache.get<SstTail>(tck);
+    let tail = this.ram<SstTail>(tck, "tail");
     if (!tail) {
       if (this.syncProbe === "none") return MISS;
       tail = this.syncTail(ref, tck);
@@ -288,7 +385,7 @@ export class TableReader {
       const e = tail.index[i]!;
       if (compareBytes(e.firstKey, key) > 0) return undefined;
       const bck = blockKey(ref, e);
-      let vs = this.cache.get<Version[]>(bck);
+      let vs = this.ramBlock(bck, ref, e, "point");
       if (!vs) {
         if (this.syncProbe !== "all") return MISS;
         vs = this.syncBlock(ref, e, bck);
@@ -322,27 +419,30 @@ export class TableReader {
 
   /**
    * Versions in composite order for keys in [start, end), one block (or one
-   * read-ahead span) per chunk. By default reads one block per ranged GET (cached,
-   * intent "scan"). With `readaheadBytes`, consecutive blocks are fetched in one
-   * ranged GET of at most that many bytes (uncached streaming, used by compaction).
+   * read-ahead span) per chunk. By default reads one block per ranged GET: the
+   * first `shortScanBlocks` with intent "scan" (cached, admissible), the rest
+   * "bulk" (RAM and local hits used, neither filled). With `readaheadBytes`,
+   * consecutive blocks are fetched in one ranged GET of at most that many bytes
+   * (uncached streaming, used by compaction).
    */
   iterate(ref: SstRef, start?: Uint8Array, end?: Uint8Array, readaheadBytes = 0): Pull<Version, ReadError> {
     let tail: SstTail | undefined;
     let i = -1;
     let finished = false;
+    let read = 0;
     const self = this;
-    const intent: ReadIntent = readaheadBytes > 0 ? "compaction" : "scan";
+    const compaction = readaheadBytes > 0;
     return Effect.gen(function* () {
       if (finished) return undefined;
       if (!tail) {
-        tail = yield* self.tail(ref, intent);
+        tail = yield* self.tail(ref, compaction ? "compaction" : "scan");
         i = start ? tail.seekBlock(start, Number.MAX_SAFE_INTEGER) : 0;
       }
       const t = tail;
       while (i < t.index.length) {
         if (end && compareBytes(t.index[i]!.firstKey, end) >= 0) break;
         let blocks: Version[][];
-        if (readaheadBytes > 0) {
+        if (compaction) {
           let j = i;
           const off = t.index[i]!.offset;
           let len = 0;
@@ -351,7 +451,7 @@ export class TableReader {
             j++;
           }
           self.stats.sourceGets++;
-          const b = yield* self.source.get({ key: ref.key, check: crcHex(ref.footerCrc), offset: off, length: len, kind: "span", intent });
+          const b = yield* self.source.get({ key: ref.key, check: crcHex(ref.footerCrc), offset: off, length: len, kind: "span", intent: "compaction" });
           if (!b || b.length !== len) return yield* new MissingObject({ key: ref.key });
           const from = i;
           blocks = yield* decode(() => {
@@ -364,7 +464,7 @@ export class TableReader {
           });
           i = j;
         } else {
-          blocks = [yield* self.block(ref, t, i, intent)];
+          blocks = [yield* self.block(ref, t, i, read++ < self.shortScanBlocks ? "scan" : "bulk")];
           i++;
         }
         const out: Version[] = [];

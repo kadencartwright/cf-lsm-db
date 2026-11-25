@@ -63,6 +63,8 @@ export interface EngineDeps {
   onCheckpoint?: (gen: number) => void;
   /** Called when maintenance becomes due (the DO arms an alarm only if earlier than already armed). */
   onDue?: (at: number) => void;
+  /** Called after GC deleted retired objects from the store (no lease, snapshot or view needs them). */
+  onObjectsDeleted?: (keys: readonly string[]) => void;
   /** Called when a compaction job needs (re)dispatch. */
   dispatch?: (job: CompactionMessage) => Effect.Effect<void, unknown>;
   log?: (event: string, data?: unknown) => void;
@@ -1297,6 +1299,7 @@ export class ShardEngine {
       if (retired.length) {
         const ks = retired.map((r) => r.key);
         yield* self.retry(self.store.delete(ks)).pipe(Effect.mapError(deathOf));
+        self.deps.onObjectsDeleted?.(ks);
         yield* self.enqueueCommit((s) => {
           const still = new Set(s.retired.map((r) => r.key));
           const del = ks.filter((k) => still.has(k));

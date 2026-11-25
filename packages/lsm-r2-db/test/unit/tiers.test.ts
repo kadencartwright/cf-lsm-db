@@ -47,7 +47,7 @@ const value = (v: Version | undefined | typeof MISS) => (v === MISS ? "MISS" : v
 const fixture = Effect.gen(function* () {
   const mem = memStore();
   const warm = memTier();
-  const e = yield* ShardEngine.open({ store: mem, shard: 0, config: smallConfig(), cache: new RangeCache(1 << 20), tiers: { local: warm } });
+  const e = yield* ShardEngine.open({ store: mem, shard: 0, config: smallConfig(), cache: new RangeCache(1 << 20), tiers: { local: warm, admission: { policy: "all" } } });
   // Two overlapping L0 tables (evens, then odds): point reads consult both.
   for (const parity of [0, 1]) {
     for (let i = parity; i < N; i += 2) yield* e.write([{ kind: "put", key: key(i), value: utf8(`v${i}`) }]);
@@ -159,11 +159,12 @@ describe("local range tier", () => {
     Effect.gen(function* () {
       const { mem, view } = yield* fixture;
       const tier = memTier();
-      const { reader } = restarted(mem, { local: tier });
+      const { reader } = restarted(mem, { local: tier, admission: { policy: "all" }, shortScanBlocks: 1 });
       const r = yield* viewScan(reader, view, { start: key(0), limit: 1000 });
       expect(r.items.length).toBe(N);
       expect(tier.offers.length).toBeGreaterThan(0);
-      expect(tier.offers.every((o) => o.intent === "scan")).toBe(true);
+      expect(tier.offers.every((o) => o.intent === "scan")).toBe(true); // bulk blocks are never offered
+      expect(reader.stats.bulkReads).toBeGreaterThan(0);
       const before = tier.offers.length;
       const compaction = new TableReader(mem, new RangeCache(0), { local: tier });
       for (const t of [...view.l0, ...view.l1]) {
@@ -179,9 +180,13 @@ describe("local range tier", () => {
     Effect.gen(function* () {
       const mem = memStore();
       const e = yield* ShardEngine.open({ store: mem, shard: 0, config: smallConfig(), cache: new RangeCache(0) });
+      // WAL objects are not offered unless asked for (they are short-lived).
+      const off = memTier();
+      yield* new SnapshotReader(mem, { maxManifestAgeMs: 0 }, new RangeCache(1 << 20), { local: off }).getPublished(0, key(0));
+      expect(off.offers.length).toBe(0);
       for (let i = 0; i < 10; i++) yield* e.write([{ kind: "put", key: key(i), value: utf8(`w${i}`) }]); // unflushed: WAL only
       const warm = memTier();
-      const r1 = new SnapshotReader(mem, { maxManifestAgeMs: 0 }, new RangeCache(1 << 20), { local: warm });
+      const r1 = new SnapshotReader(mem, { maxManifestAgeMs: 0 }, new RangeCache(1 << 20), { local: warm, admission: { wal: true } });
       expect(fromUtf8((yield* r1.getPublished(0, key(3))).value!)).toBe("w3");
       expect(warm.offers.filter((o) => o.kind === "wal").length).toBeGreaterThan(0);
 
@@ -195,6 +200,99 @@ describe("local range tier", () => {
       const r3 = new SnapshotReader(mem, { maxManifestAgeMs: 0 }, new RangeCache(1 << 20), { local: bad });
       expect(fromUtf8((yield* r3.getPublished(0, key(7))).value!)).toBe("w7");
       expect(r3.tables.stats.localCorrupt).toBeGreaterThan(0);
+    }),
+  );
+});
+
+describe("admission policies and scans", () => {
+  const offered = (t: MemTier, kind: string) => t.offers.filter((o) => o.kind === kind).length;
+
+  it.live("all / second-fetch / meta-second / meta-repeat decide what is offered, and when", () =>
+    Effect.gen(function* () {
+      const { mem, view } = yield* fixture;
+      const k = key(9);
+      // Refetch on every read (RAM never holds anything): the second read is a second source fetch.
+      const twice = (policy: "all" | "second-fetch" | "meta-second") =>
+        Effect.gen(function* () {
+          const t = memTier();
+          const r = new TableReader(mem, new RangeCache(0), { local: t, admission: { policy } });
+          yield* viewGet(r, view, k);
+          const first = { tail: offered(t, "tail"), block: offered(t, "block") };
+          // A different tier copy so the second read is not served locally.
+          const r2 = new TableReader(mem, new RangeCache(0), { local: { ...t, getSync: () => undefined }, admission: { policy } });
+          (r2 as unknown as { seen: unknown }).seen = (r as unknown as { seen: unknown }).seen;
+          yield* viewGet(r2, view, k);
+          return { first, second: { tail: offered(t, "tail") - first.tail, block: offered(t, "block") - first.block } };
+        });
+      const all = yield* twice("all");
+      expect(all.first.tail).toBeGreaterThan(0);
+      expect(all.first.block).toBeGreaterThan(0);
+      const sf = yield* twice("second-fetch");
+      expect(sf.first).toEqual({ tail: 0, block: 0 });
+      expect(sf.second.tail).toBeGreaterThan(0);
+      expect(sf.second.block).toBeGreaterThan(0);
+      const ms = yield* twice("meta-second");
+      expect(ms.first.tail).toBeGreaterThan(0);
+      expect(ms.first.block).toBe(0);
+      expect(ms.second.block).toBeGreaterThan(0);
+
+      // meta-repeat: a block that stays in RAM is offered on its second logical access, from RAM bytes.
+      const t = memTier();
+      const r = new TableReader(mem, new RangeCache(1 << 20), { local: t, admission: { policy: "meta-repeat" } });
+      yield* viewGet(r, view, k);
+      expect(offered(t, "tail")).toBeGreaterThan(0);
+      expect(offered(t, "block")).toBe(0);
+      const gets = r.stats.sourceGets;
+      expect(value(viewGetSync(r, view, k))).toBe("v9"); // a RAM hit on the synchronous path
+      expect(offered(t, "block")).toBeGreaterThan(0);
+      expect(r.stats.lateOffers).toBeGreaterThan(0);
+      expect(r.stats.sourceGets).toBe(gets); // no refetch to admit
+      // The offered bytes are the real block: a restarted reader answers from them.
+      const again = restarted(mem, { local: memTier({}, t), syncProbe: "all" });
+      expect(value(viewGetSync(again.reader, view, k))).toBe("v9");
+    }),
+  );
+
+  it.live("a long scan neither fills RAM past its first blocks nor offers them, and leaves hot entries in RAM", () =>
+    Effect.gen(function* () {
+      const { mem, view } = yield* fixture;
+      const t = memTier();
+      const r = new TableReader(mem, new RangeCache(16 << 10), { local: t, admission: { policy: "all" }, shortScanBlocks: 2 });
+      const hot = [key(3), key(40)];
+      for (const k of hot) yield* viewGet(r, view, k);
+      const res = yield* viewScan(r, view, { start: key(0), limit: 1000 });
+      expect(res.items.map((x) => fromUtf8(x.key))).toEqual(Array.from({ length: N }, (_, i) => fromUtf8(key(i))));
+      expect(r.stats.bulkReads).toBeGreaterThan(0);
+      for (const k of hot) expect(viewGetSync(r, view, k)).not.toBe(MISS); // still in RAM
+      expect(t.offers.filter((o) => o.intent === "bulk").length).toBe(0);
+    }),
+  );
+
+  it.live("without a local tier the RAM path does no admission bookkeeping", () =>
+    Effect.gen(function* () {
+      const { mem, view } = yield* fixture;
+      const r = new TableReader(mem, new RangeCache(1 << 20));
+      for (let i = 0; i < N; i++) yield* viewGet(r, view, key(i));
+      for (let i = 0; i < N; i++) expect(value(viewGetSync(r, view, key(i)))).toBe(`v${i}`);
+      expect(r.stats.byKind.block).toEqual({ ram: 0, local: 0, source: 0, offers: 0 });
+      expect(r.stats.offers + r.stats.notAdmitted + r.stats.lateOffers).toBe(0);
+    }),
+  );
+
+  it.live("a short scan reads only the blocks its page needs (merge read-ahead bounded by the limit)", () =>
+    Effect.gen(function* () {
+      const mem = memStore();
+      const e = yield* ShardEngine.open({ store: mem, shard: 0, config: smallConfig(), cache: new RangeCache(0) });
+      yield* e.write(Array.from({ length: 400 }, (_, i) => ({ kind: "put" as const, key: key(i), value: utf8(`v${i}`) })));
+      yield* e.flush();
+      const view: ReadView = { mem: [], l0: e.state.l0, l1: e.state.l1, atSeq: e.state.lastSeq };
+      const r = new TableReader(mem, new RangeCache(0));
+      const page = yield* viewScan(r, view, { start: key(20), limit: 3 });
+      expect(page.items.map((x) => fromUtf8(x.key))).toEqual([20, 21, 22].map((i) => fromUtf8(key(i))));
+      expect(page.more).toBe(true);
+      const blocks = (yield* new TableReader(mem, new RangeCache(0)).tail(view.l0[0]!)).index.length;
+      expect(blocks).toBeGreaterThan(20);
+      expect(r.stats.sourceGets).toBeLessThanOrEqual(1 + 2); // the tail and the block(s) holding keys 20-23
     }),
   );
 });

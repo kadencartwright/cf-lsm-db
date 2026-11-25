@@ -64,14 +64,19 @@ export interface ScanResult {
   more: boolean;
 }
 
-/** All versions of a view for keys in [start, end), merged in composite order. */
-export function viewVersions(reader: TableReader, view: ReadView, start?: Uint8Array, end?: Uint8Array): Pull<Version, ReadError> {
+/**
+ * All versions of a view for keys in [start, end), merged in composite order.
+ * `chunk` bounds how many merged versions are produced per pull (and so how far
+ * the merge reads ahead in every source).
+ */
+export function viewVersions(reader: TableReader, view: ReadView, start?: Uint8Array, end?: Uint8Array, chunk = 1024): Pull<Version, ReadError> {
   return mergeSources([
     ...view.mem.map((m) => fromIterator(m.range(start, end, view.atSeq))),
     ...view.l0.filter((t) => t.minSeq <= view.atSeq).map((t) => reader.iterate(t, start, end)),
     iterateRun(reader, view.l1, start, end),
-  ]);
+  ], chunk);
 }
 
+/** A page of visible items. The merge reads ahead only as far as the page needs (limit + 1 decides `more`). */
 export const viewScan = (reader: TableReader, view: ReadView, o: ScanOptions): Effect.Effect<ScanResult, ReadError> =>
-  collect(visible(viewVersions(reader, view, o.start, o.end), view.atSeq), o.limit);
+  collect(visible(viewVersions(reader, view, o.start, o.end, Math.max(1, Math.min(1024, o.limit + 1))), view.atSeq), o.limit);

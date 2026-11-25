@@ -16,8 +16,12 @@ import type { StorageError } from "./errors.ts";
 import type { ObjectStoreShape } from "./store.ts";
 
 export type RangeKind = "tail" | "block" | "wal" | "span";
-/** Why a range is read: tiers may admit point reads and skip scans. Compaction spans are never offered. */
-export type ReadIntent = "point" | "scan" | "compaction";
+/**
+ * Why a range is read. "point" and "scan" (the first blocks of a range scan)
+ * fill RAM and may be admitted; "bulk" (a scan past its first blocks) uses RAM
+ * and local hits but fills neither; "compaction" bypasses both tiers.
+ */
+export type ReadIntent = "point" | "scan" | "bulk" | "compaction";
 
 /** A byte range of an object that is never rewritten. `check` (footer CRC or sha256) pins its identity. */
 export interface ImmutableRange {
@@ -63,12 +67,75 @@ export const guardedSource = <E>(inner: RangeSource, guard: Effect.Effect<void, 
  */
 export type SyncProbe = "none" | "tails" | "all";
 
+/**
+ * Which source-read ranges are offered to the local tier (offers cost durable
+ * writes; hits never do). Point and short-scan reads only; never compaction or
+ * bulk-scan reads.
+ *   "all"          every eligible tail and block on its first source read (A)
+ *   "second-fetch" tails and blocks on their second source read (B)
+ *   "meta-second"  tails at once; blocks on their second source read (C)
+ *   "meta-repeat"  tails at once; blocks on their `repeat`-th logical access,
+ *                  RAM hits included, using the bytes RAM already holds (D)
+ * WAL objects are offered only with `wal: true` (they are short-lived: flushed
+ * into tables soon after they are written).
+ */
+export type AdmissionPolicy = "all" | "second-fetch" | "meta-second" | "meta-repeat";
+export interface AdmissionConfig {
+  policy: AdmissionPolicy;
+  /** meta-repeat: logical accesses before a block is offered (>= 2). */
+  repeat: number;
+  /** Source reads remembered for second-fetch decisions (32-bit hashes, FIFO). */
+  seenEntries: number;
+  wal: boolean;
+}
+/**
+ * Default: meta-repeat. Measured (results/admission-bench.json): it is the only
+ * policy that persists a small hot working set that RAM never evicts (restart
+ * R2 GETs 2,740 → 46 uniform, 1,827 → 771 hot, where meta-second and
+ * second-fetch save nothing), matches second-fetch when the working set exceeds
+ * RAM, and writes fewer rows than "all" when blocks are read once.
+ */
+export const defaultAdmission: AdmissionConfig = { policy: "meta-repeat", repeat: 2, seenEntries: 65_536, wal: false };
+
+/** A bounded FIFO set of 32-bit hashes of range ids (about 4 bytes per entry plus the set). */
+export class SeenSet {
+  private ring: Int32Array;
+  private set = new Set<number>();
+  private pos = 0;
+  private filled = 0;
+  constructor(readonly capacity: number) {
+    this.ring = new Int32Array(Math.max(1, capacity));
+  }
+  static hash(id: string): number {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 0x01000193);
+    return h | 0;
+  }
+  /** True if `id` was seen before; records it either way. */
+  seen(id: string): boolean {
+    const h = SeenSet.hash(id);
+    if (this.set.has(h)) return true;
+    if (this.filled === this.ring.length) this.set.delete(this.ring[this.pos]!);
+    else this.filled++;
+    this.ring[this.pos] = h;
+    this.pos = (this.pos + 1) % this.ring.length;
+    this.set.add(h);
+    return false;
+  }
+  get size() {
+    return this.set.size;
+  }
+}
+
 export interface TableTiers {
   local?: LocalRangeTier;
   source?: RangeSource;
   syncProbe?: SyncProbe;
   /** Skip the async-path probe of a range the sync path just missed (default true). */
   probeMemo?: boolean;
+  admission?: Partial<AdmissionConfig>;
+  /** Blocks of one scan iterator read with intent "scan" before it switches to "bulk" (default 4). */
+  shortScanBlocks?: number;
 }
 
 export interface TierStats {
@@ -88,5 +155,14 @@ export interface TierStats {
   localErrors: number;
   offers: number;
   sourceGets: number;
+  /** By range kind: RAM hits, local hits (both paths), source reads, offers. */
+  byKind: Record<"tail" | "block" | "wal", { ram: number; local: number; source: number; offers: number }>;
+  /** Offers made later from RAM bytes (meta-repeat). */
+  lateOffers: number;
+  /** Source reads not offered: first sight (second-fetch policies), bulk, compaction, WAL. */
+  notAdmitted: number;
+  /** Bulk-scan blocks read without filling RAM. */
+  bulkReads: number;
 }
-export const emptyTierStats = (): TierStats => ({ localHits: 0, localMisses: 0, syncLocalHits: 0, syncLocalMisses: 0, duplicateProbes: 0, memoSkips: 0, localCorrupt: 0, localErrors: 0, offers: 0, sourceGets: 0 });
+const kindStats = () => ({ ram: 0, local: 0, source: 0, offers: 0 });
+export const emptyTierStats = (): TierStats => ({ localHits: 0, localMisses: 0, syncLocalHits: 0, syncLocalMisses: 0, duplicateProbes: 0, memoSkips: 0, localCorrupt: 0, localErrors: 0, offers: 0, sourceGets: 0, byKind: { tail: kindStats(), block: kindStats(), wal: kindStats() }, lateOffers: 0, notAdmitted: 0, bulkReads: 0 });

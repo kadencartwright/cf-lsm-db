@@ -198,33 +198,50 @@ replay. Their absence never affects correctness.
     - Bytes from it go through the same decode, CRC and sha256 checks as R2
       bytes. Bytes that fail are dropped and re-read from the source.
     - A tier that throws counts as a miss, and `offer` never blocks.
-    - Compaction reads are never offered.
     - `syncProbe` (`none` | `tails` | `all`) decides what the synchronous
-      `getCached` fast path may read from it. The default is `none`.
+      `getCached` fast path may read from it. It defaults to `none`, and stays
+      experimental (see docs/range-cache.md).
+  - **Admission (core, platform-neutral).** Reads carry an intent: `point`;
+    `scan` (the first `shortScanBlocks`, default 4, of each scan iterator);
+    `bulk` (the rest of a scan); `compaction`.
+    - Only `point` and `scan` reads are offered. `bulk` reads use RAM and local
+      hits but fill neither. Compaction bypasses both tiers.
+    - Policies: `all`, `second-fetch`, `meta-second`, and **`meta-repeat`
+      (default)**. Tails are offered at once. A block is offered on its second
+      logical access, RAM hits included, from the bytes RAM already holds: no
+      refetch or re-encoding.
+    - WAL objects are offered only with `wal: true`.
+    - Second-fetch tracking is a bounded FIFO of 32-bit id hashes.
+    - A range found corrupt is re-offered once its good bytes are read,
+      whatever the policy.
   - **Range source (seam B).** It reads ranges on a local miss. The default is
     the object store, and remote caches decorate it. A reader session's lease
     guard wraps the outermost source.
+- **Scan pages read only what they need.** `viewScan` bounds the merge's chunk
+  to `limit + 1` versions. A short scan used to read about 1,024 versions per
+  source (fixed in Phase 1).
 - **The owner's DO SQLite range tier** (`cloudflare/range-cache.ts`) is
   experimental and **off unless configured**: `SLATE_RANGE_CACHE` JSON, or the
-  `/test/<shard>/range-cache` hook. It holds R2 ranges in a rebuildable
-  `range_cache` table beside `meta`. R2 stays the only authority, and the table
-  can be wiped at any time.
-  - **Reads.** `getSync` is a synchronous SELECT and never writes.
-  - **Offers.** Offered bytes go into a bounded, deduplicated in-memory queue.
-    When it is full, the offer is dropped; the engine is never held back. The
-    queue is lost on restart.
-  - **Writes.** They are made in bounded batches, one `transactionSync` each, on
-    one of two schedules:
-    - `background`: a timer;
-    - `alarm`: the shared maintenance alarm is armed, and its handler writes one
-      batch before maintenance.
+  `/test/<shard>/range-cache` hook. It holds R2 ranges in rebuildable tables
+  beside `meta`; R2 stays the only authority. Details, measurements and
+  limitations are in docs/range-cache.md.
+  - **Storage.** One WITHOUT ROWID tree per range (`single`, default; one billed
+    row per insert), plus one row per (class, object) for FIFO order and bytes.
+  - **Bounds.** 512 MiB total cap. Soft class budgets: meta (tails) 64 MiB, wal
+    0, data the rest; a class may borrow while under the cap. Eviction is FIFO
+    by object, from the class furthest over its budget. `maxDatabaseBytes`
+    (1 GiB) guards the real SQLite size.
+  - **Writes.** A bounded, deduplicated in-memory queue is lost on restart, and
+    is dropped rather than slowing the engine. Batches are bounded, one
+    `transactionSync` each, on a **one-shot `background` timer (default)**, or
+    on the shared alarm (`alarm`, kept for comparison). Nothing is scheduled
+    once the queue is drained: strict scale-to-zero. No writes on hits.
   - **Output gate.** `sql.exec` has no unconfirmed option, so cache writes are
-    output-gated like any other write. The batch size is bounded by entries and
-    bytes, not time: the clock doesn't advance inside synchronous code in workerd.
-  - **Experimental policies** (pending D3/D4): admission by read intent
-    (`admit`, default `["point"]`), and FIFO eviction past `capBytes`.
-  - **Cost.** Each cached range costs 2 rows written (the row plus the id index).
-  - **Corruption.** A corrupt row is deleted and replaced in the same batch.
+    output-gated like every other write of the object. A write that fails to
+    confirm resets the object (platform behaviour).
+  - **Cleanup.** GC calls `onObjectsDeleted` after deleting retired tables,
+    which only happens once no lease, snapshot or view needs them. The tier then
+    removes those objects' ranges in bounded steps.
 - **Reader sessions check their lifetime on every read.** `ReadSession.get` /
   `scan` check the lease (renewing it if allowed) before answering, even when
   RAM or the local tier holds every byte. They also check before each fetch. A

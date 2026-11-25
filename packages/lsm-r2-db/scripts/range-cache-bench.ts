@@ -4,8 +4,9 @@
  *
  *   pnpm --filter @slate/lsm-r2-db range-cache-bench [-- keys=30000 reads=4000 rate=400 steadyS=20 writers=4 runs=2 r2GetMs=12]
  *
- * One shard. Variants: no tier; alarm and background schedules × syncProbe
- * none / tails / all (memo on). Experimental admission ["point"], FIFO cap.
+ * One shard. Variants: no tier; admission A (all), C (meta-second), D
+ * (meta-repeat) with background batches and the single-tree schema; D with the
+ * rowid schema; D with alarm batches. syncProbe none (the configured default).
  * R2 GET latency for SST ranges is simulated with a fault-injection delay (local
  * R2 is a file); the RAM cache is 2 MiB so the working set exceeds it.
  *
@@ -71,9 +72,14 @@ function workerdCpuMs(pid: number): number {
 }
 
 type Variant = { name: string; config: Record<string, unknown> };
+const base = { enabled: true, schedule: "background", syncProbe: "none", schema: "single", flushDelayMs: 1000 };
 const VARIANTS: Variant[] = [
   { name: "no tier", config: { enabled: false } },
-  ...(["alarm", "background"] as const).flatMap((schedule) => (["none", "tails", "all"] as const).map((syncProbe) => ({ name: `${schedule} / ${syncProbe}`, config: { enabled: true, schedule, syncProbe, admit: ["point"], flushDelayMs: 1000 } }))),
+  { name: "A all", config: { ...base, admission: { policy: "all" } } },
+  { name: "C meta-second", config: { ...base, admission: { policy: "meta-second" } } },
+  { name: "D meta-repeat", config: { ...base, admission: { policy: "meta-repeat" } } },
+  { name: "D rowid schema", config: { ...base, schema: "rowid", admission: { policy: "meta-repeat" } } },
+  { name: "D alarm", config: { ...base, schedule: "alarm", admission: { policy: "meta-repeat" } } },
 ];
 
 const program = Effect.gen(function* () {
@@ -194,6 +200,16 @@ const program = Effect.gen(function* () {
     memoSkips: s.tables.memoSkips,
     sqliteRowsRead: s.rangeCache?.rowsRead ?? 0,
     sqliteRowsWritten: s.rangeCache?.rowsWritten ?? 0,
+    inserted: s.rangeCache?.inserted ?? 0,
+    rowsPerInsert: s.rangeCache?.inserted ? +(s.rangeCache.rowsWritten / s.rangeCache.inserted).toFixed(3) : null,
+    rowsReadPerHit: s.rangeCache?.hits ? +(s.rangeCache.rowsRead / s.rangeCache.hits).toFixed(3) : null,
+    cachedBytes: s.rangeCache?.tableBytes ?? 0,
+    databaseBytes: s.rangeCache?.databaseBytes ?? 0,
+    timersStarted: s.rangeCache?.timersStarted ?? 0,
+    timerArmed: s.rangeCache?.timerArmed ?? false,
+    localBlockHits: s.tables.byKind?.block.local ?? 0,
+    localTailHits: s.tables.byKind?.tail.local ?? 0,
+    lateOffers: s.tables.lateOffers ?? 0,
     tierFlushes: s.rangeCache?.flushes ?? 0,
     queued: s.rangeCache?.queued ?? 0,
     dropped: s.rangeCache?.dropped ?? 0,
@@ -265,6 +281,14 @@ const program = Effect.gen(function* () {
         r2ClassA: med(rs.map((r) => r.r2ClassA)),
         sqliteRowsRead: med(rs.map((r) => r.sqliteRowsRead)),
         sqliteRowsWritten: med(rs.map((r) => r.sqliteRowsWritten)),
+        inserted: med(rs.map((r) => r.inserted)),
+        rowsPerInsert: med(rs.map((r) => r.rowsPerInsert ?? 0)),
+        rowsReadPerHit: med(rs.map((r) => r.rowsReadPerHit ?? 0)),
+        cachedBytes: med(rs.map((r) => r.cachedBytes)),
+        databaseBytes: med(rs.map((r) => r.databaseBytes)),
+        timersStarted: med(rs.map((r) => r.timersStarted)),
+        timerArmedAtEnd: rs.some((r) => r.timerArmed),
+        localBlockHits: med(rs.map((r) => r.localBlockHits)),
         syncHits: med(rs.map((r) => r.syncHits)),
         asyncHits: med(rs.map((r) => r.asyncHits)),
         memoSkips: med(rs.map((r) => r.memoSkips)),
