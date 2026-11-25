@@ -41,4 +41,23 @@ describe("Iceberg REST catalog on Durable Objects + R2 (emulated)", () => {
     expect((await api("DELETE", "/namespaces/an/tables/ev")).status).toBe(204);
     expect((await api("GET", "/namespaces/an/tables/ev")).status).toBe(404);
   });
+
+  it("multi-table transaction + rename across per-table Durable Objects", async () => {
+    await api("POST", "/namespaces", { namespace: ["tx"] });
+    for (const n of ["a", "b"]) expect((await api("POST", "/namespaces/tx/tables", { name: n, schema })).status).toBe(200);
+    const ident = (name: string) => ({ namespace: ["tx"], name });
+    const t = await api("POST", "/transactions/commit", { "table-changes": [{ identifier: ident("a"), ...commit(1, 1, null) }, { identifier: ident("b"), ...commit(2, 1, null) }] });
+    expect(t.status).toBe(204);
+    // a conflicting single-table commit (via b's DO) and a transaction (via the root DO): CAS decides
+    const [single, txn] = await Promise.all([
+      api("POST", "/namespaces/tx/tables/b", commit(3, 2, 2)),
+      api("POST", "/transactions/commit", { "table-changes": [{ identifier: ident("a"), ...commit(4, 2, 1) }, { identifier: ident("b"), ...commit(5, 2, 2) }] }),
+    ]);
+    const a = (await api("GET", "/namespaces/tx/tables/a")).body.metadata["current-snapshot-id"];
+    const b = (await api("GET", "/namespaces/tx/tables/b")).body.metadata["current-snapshot-id"];
+    if (txn.status === 204) expect([a, b]).toEqual([4, 5]);
+    else expect([a, b]).toEqual([1, single.status === 200 ? 3 : 2]); // never half a transaction
+    expect((await api("POST", "/tables/rename", { source: ident("a"), destination: ident("a2") })).status).toBe(204);
+    expect((await api("GET", "/namespaces/tx/tables")).body.identifiers.map((i: any) => i.name)).toEqual(["a2", "b"]);
+  });
 });

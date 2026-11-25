@@ -50,8 +50,13 @@ ARROW = pa.schema([
 ])
 
 
-def catalog():
-    return load_catalog("local", type="rest", uri=os.environ.get("CATALOG_URI", "http://slate-an-catalog:8181"), warehouse="s3://warehouse/", **S3)
+CREDENTIAL = os.environ.get("CATALOG_CREDENTIAL", "exporter:exporter-secret")
+
+
+def catalog(credential: str = CREDENTIAL, storage: bool = True):
+    """OAuth2 client credentials against the slate catalog; storage=False relies on vended credentials."""
+    extra = S3 if storage else {}
+    return load_catalog("local", type="rest", uri=os.environ.get("CATALOG_URI", "http://slate-an-catalog:8181"), warehouse="s3://warehouse/", credential=credential, scope="catalog", **extra)
 
 
 # PyIceberg 0.12 rebases a conflicting append and retries it, dropping the

@@ -74,13 +74,17 @@ async function up() {
     else
       docker("run", "-d", "--name", CATALOG, "--network", NET, "-v", `${root}:/app:ro`, "-w", "/app",
         "-e", `S3_ENDPOINT=http://${RUSTFS}:9000`, "-e", "CATALOG_PORT=8181",
+        // OAuth2 client-credentials auth + local credential vending (throwaway local secrets).
+        "-e", "CATALOG_AUTH_SECRET=local-hmac-key", "-e", "CATALOG_CLIENTS=exporter:exporter-secret:write,analyst:analyst-secret:read,admin:admin-secret:admin", "-e", "CATALOG_VEND=1",
         "node:24.19.0-bookworm-slim", "node", "--import", "tsx", "src/catalog/server.ts");
   }
   execFileSync("docker", ["build", "-q", "-t", PY_IMAGE, join(root, "analytics/py")], { stdio: ["ignore", "ignore", "inherit"] });
   if (tryDocker("inspect", PY)) docker("rm", "-f", PY);
   docker("run", "-d", "--name", PY, "--network", NET, "-e", `CATALOG_URI=http://${CATALOG}:8181`, "-e", `S3_ENDPOINT=http://${RUSTFS}:9000`, "-e", `S3_HOSTPORT=${RUSTFS}:9000`, PY_IMAGE);
   for (let i = 0; i < 120; i++) {
-    if (tryDocker("exec", PY, "python", "-c", `import urllib.request;urllib.request.urlopen('http://${CATALOG}:8181/v1/config')`) !== null) return console.error("analytics stack up");
+    if (tryDocker("exec", PY, "python", "-c", `import urllib.request,urllib.error
+try: urllib.request.urlopen('http://${CATALOG}:8181/v1/config')
+except urllib.error.HTTPError: pass`) !== null) return console.error("analytics stack up");
     await new Promise((r) => setTimeout(r, 500));
   }
   throw new Error("catalog did not come up");
@@ -272,6 +276,42 @@ async function query(table: string) {
   for (const q of out.slice(1)) console.error(`${q.team.padEnd(6)} ${q.query.padEnd(30)} team=${q.teamEvents} cold=${q.runs[0].ms}ms/${(q.runs[0].s3Bytes / 2 ** 20).toFixed(2)}MiB/${q.runs[0].s3Requests}req warm=${Math.min(...q.runs.slice(1).map((r: any) => r.ms))}ms/${(q.runs.at(-1).s3Bytes / 2 ** 20).toFixed(2)}MiB`);
 }
 
+/** SIGKILL the catalog process during concurrent exactly-once appends; restart; verify. */
+async function catalogCrash(workers = 6, ranges = 40, kills = 3) {
+  for (const f of ["crashload.py", "crashverify.py"]) docker("cp", join(root, "analytics/py", f), `${PY}:/app/${f}`);
+  const table = `crash_${Date.now().toString(36)}`;
+  await py(["-c", `from common import table; table("${table}")`]);
+  const outcomes: any[] = [];
+  const runs = Array.from({ length: workers }, (_, w) =>
+    new Promise<void>((res, rej) => {
+      const p = spawn("docker", ["exec", PY, "python", "crashload.py", table, String(w), String(ranges)]);
+      createInterface({ input: p.stdout }).on("line", (l) => outcomes.push(JSON.parse(l)));
+      p.on("exit", (c) => (c === 0 ? res() : rej(new Error(`crashload ${w} exit ${c}`))));
+    }),
+  );
+  const killLog: any[] = [];
+  for (let k = 0; k < kills; k++) {
+    await new Promise((r) => setTimeout(r, 2500));
+    const before = outcomes.length;
+    docker("kill", "-s", "KILL", CATALOG);
+    await new Promise((r) => setTimeout(r, 1500));
+    docker("start", CATALOG);
+    killLog.push({ kill: k + 1, rangesDoneBeforeKill: before });
+  }
+  await Promise.all(runs);
+  const v = JSON.parse(await py(["crashverify.py", table, String(workers), String(ranges)]));
+  results.catalogCrash = { table, workers, ranges, kills: killLog, committed: outcomes.filter((o) => o.status === "committed").length, alreadyCommitted: outcomes.filter((o) => o.status === "already-committed").length, rangesWithErrors: outcomes.filter((o) => o.errors > 0).length, retriesTotal: outcomes.reduce((a, o) => a + o.errors, 0), verify: v };
+  save();
+  console.error("catalog crash", JSON.stringify(results.catalogCrash));
+}
+
+async function authCheck(table: string) {
+  docker("cp", join(root, "analytics/py/authcheck.py"), `${PY}:/app/authcheck.py`);
+  results.authCheck = { table, ...JSON.parse(await py(["authcheck.py", table])) };
+  save();
+  console.error("auth check", JSON.stringify(results.authCheck));
+}
+
 function down() {
   for (const c of [PY, CATALOG, RUSTFS]) tryDocker("rm", "-f", c);
   tryDocker("network", "rm", NET);
@@ -284,5 +324,7 @@ if (cmd === "up") await up();
 else if (cmd === "e2e") await e2e(num(a1, 1_000_000));
 else if (cmd === "bulk") await bulk(a1!, num(a2, 10_000_000));
 else if (cmd === "query") await query(a1!);
+else if (cmd === "catalog-crash") await catalogCrash();
+else if (cmd === "auth-check") await authCheck(a1!);
 else if (cmd === "down") down();
 else throw new Error("usage: up | e2e [n] | bulk <table> <n> | query <table> | down");

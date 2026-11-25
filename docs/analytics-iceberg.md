@@ -78,29 +78,80 @@ With DuckDB connected straight to RustFS and no proxy, trends queries took **2.0
 
 ## Hand-rolled Iceberg REST catalog (`src/catalog/`)
 
-- **Core (`core.ts`, platform-agnostic, over `ObjectStore`):**
-  - **Pointer chain.** Each table is a chain of numbered pointer records `catalog/t/<ns>/<table>/v/<N>`, created with If-None-Match:*. A commit loads head N, checks the client's requirements, applies the updates, writes a uniquely named `NNNNN-<uuid>.metadata.json`, then conditionally creates pointer N+1. A writer that loses the race gets 409 `CommitFailedException`.
-  - **Versions are never reused**, including across drop/re-create, so fencing stays sound.
-  - **Head pointers are cached in memory.** Loads probe `v/<N+1>` with a GET instead of listing.
-- **Server-side exactly-once export guard.** A snapshot whose summary carries `slate.shard/seq_from/seq_to` must start at that shard's watermark + 1. The catalog keeps the watermark in table property `slate.export.shard.<n>`, and clients cannot set or remove it. Duplicates, overlaps and gaps are rejected with 409, whatever the client's retry or rebase behaviour.
-- **Hosts:**
-  - **Node (`server.ts`)** runs in the local Docker stack, against RustFS.
-  - **Cloudflare (`worker.ts`)**: the API Worker forwards `/iceberg/v1/...` to one Durable Object per table, or a root object for namespace operations, with R2 as storage.
-- **REST subset.** It implements what PyIceberg 0.12 and DuckDB 1.5 use: config, namespaces (list/create/load/exists/drop/properties), tables (list/create/load/exists/commit/drop/metrics), the v2 requirements, and these updates: assign-uuid, upgrade-format-version, add/set schema, spec and sort order, add-snapshot, set/remove ref, remove-snapshots, set-location, set/remove properties, set/remove statistics.
-- **Not implemented:** views, rename, register, multi-table transactions, credential vending, auth, and metadata-file GC.
-- **Tests:**
-  - `test/unit/catalog.test.ts`: lifecycle, stale-requirement 409, two catalog instances racing over one store (exactly one winner), the export guard, and version numbers never reused.
-  - `test/workers/catalog.test.ts`: the same behaviour through the Worker and DOs over emulated R2.
-- **End-to-end on the hand-rolled catalog (1M events):**
-  - **Duplicate exporters, retries off:** one `committed`, one `already-committed`.
-  - **Duplicate exporters with PyIceberg's auto-rebase re-enabled:** still exactly one commit (`rebaseRace.exactlyOnce: true`). This time the catalog guard is what stops the duplicate.
-  - **Verify:** 1,000,000 rows, all distinct, per-shard counts exact.
-  - **Queries:** DuckDB queries match the fixture runs (same bytes and request counts).
+### Storage
+
+All catalog state lives in one object store, and nothing else is authoritative. It holds:
+
+- namespace records;
+- one numbered pointer chain per table or view (`catalog/<t|v>/<ns>/<name>/v/<N>`), each record created with If-None-Match:*;
+- rename intents, keyed by destination;
+- transaction records plus create-if-absent decision records;
+- uniquely named `NNNNN-<uuid>.metadata.json` documents.
+
+Version numbers are never reused, including across drop, re-create and rename, and pointer records are never deleted. That keeps fencing sound.
+
+### Operations
+
+- **Single-object commit.** The catalog loads head N and checks the requirements. It then applies the updates, writes the metadata file and conditionally creates pointer N+1. The loser of a race gets 409, and its metadata file is deleted.
+- **Multi-table transactions** (`POST /v1/transactions/commit`):
+  1. Write every metadata file.
+  2. Write the transaction record.
+  3. Create a *pending* pointer in each table.
+  4. Create the decision record `committed` with create-if-absent. This is the atomic commit point.
+
+  Readers only ever see a pending version once its decision says `committed`. Aborted versions are skipped forever. While a transaction is undecided, commits on its tables get 409. Anyone may abort a transaction after `TXN_TIMEOUT_MS` (30 s), and a coordinator that loses that race finds `aborted` and fails.
+- **Rename (tables and views)** happens in four steps:
+  1. Reserve the destination with an intent record.
+  2. Place a `movedTo` tombstone at source N+1.
+  3. Create the destination pointer.
+  4. Release the intent.
+
+  Accessing the destination and any table listing settle interrupted renames. If our tombstone exists, the rename rolls forward. If the source moved on instead, it is aborted. A listing never shows both names.
+- **Views.** Iceberg view metadata v1 covers create, load, list, drop, rename, `assert-view-uuid`, add-schema, add/set view version, location and properties. Tables and views share one name space.
+- **Register.** It adopts an existing metadata file.
+- **Metadata cleanup.**
+  - The catalog honours Iceberg's `write.metadata.delete-after-commit.enabled` and `write.metadata.previous-versions-max`.
+  - It deletes the metadata files of failed commits immediately.
+  - An admin-only orphan sweep, `POST /v1/slate/maintenance {namespace, table, graceMs}`, removes crash leftovers older than the grace period that no pointer or metadata-log entry references.
+- **Exactly-once export guard.** A snapshot whose summary carries `slate.shard/seq_from/seq_to` must start at that shard's watermark + 1. The catalog keeps the watermark in table property `slate.export.shard.<n>`, and clients get 400 if they try to set or remove it.
+
+### Auth and credential vending
+
+- **Auth.** OAuth2 client credentials (`POST /v1/oauth/tokens`) issue HMAC-signed bearer tokens. Clients have `read`, `write` or `admin` roles: reads need `read`, mutations need `write`, maintenance needs `admin`. Missing or forged tokens get 401, and an insufficient role gets 403.
+- **Credential vending.** With `X-Iceberg-Access-Delegation: vended-credentials`, the catalog returns `config` and `storage-credentials` per table.
+  - The local Node host vends its configured RustFS keys.
+  - **On Cloudflare the hook must mint short-lived R2 credentials scoped to the table prefix** (R2 temporary access credentials API). The Worker host currently vends only static keys passed as secrets, which is acceptable for local testing and nothing else.
+
+### Hosts
+
+- **Node (`server.ts`)** serves the local Docker stack.
+- **Cloudflare (`worker.ts`)**: `/iceberg/v1/...` in the API Worker, with one Durable Object per table or view and a root object for namespaces, renames, transactions and tokens. Its env carries R2 plus `CATALOG_AUTH_SECRET`, `CATALOG_CLIENTS` and the `CATALOG_VEND_*` settings.
+
+### Verification
+
+- **Unit tests (`test/unit/catalog.test.ts`, 20 tests)** cover the protocol and crash recovery. Each crash test kills the catalog at a storage step with FaultStore, then recovers with a fresh instance:
+  - **Commit:** a crash before the pointer leaves the commit invisible, and the orphan is swept after grace. A crash after the pointer means it committed, and a blind retry gets 409.
+  - **Rename:** for three crash points, the rename is completed on next access with no leftover intent. If the source moved on first, the rename is aborted.
+  - **Transaction:** for four crash points the result is all-or-nothing, and stale transactions are aborted after the timeout. A paused coordinator cannot commit after being timed out.
+- **workerd tests (`test/workers/catalog.test.ts`)** cover lifecycle, conflicts and the guard through the Worker and Durable Objects. They also race a transaction (root DO) against a single-table commit (per-table DO), and the result is never half a transaction.
+- **Real clients against the authenticated catalog (`pnpm analytics auth-check`, `results/analytics-iceberg.json`):**
+  - A PyIceberg read-only client's write is refused (403).
+  - A bad secret is refused.
+  - PyIceberg with no S3 keys reads through vended credentials.
+  - DuckDB with only OAuth2 and vended credentials counts all 20,000 rows.
+  - The 20k end-to-end run (export races, verify, queries) passes with auth on.
+- **Process-level crash (`pnpm analytics catalog-crash`).** Six PyIceberg writers made exactly-once appends of 40 ranges each while the catalog container was **SIGKILLed 3 times** and restarted. Writers retried 989 times across 53 ranges. The result was 2,400 rows with 2,400 distinct ids, 240 snapshots (one per range), and exact per-shard watermarks (`exactlyOnce: true`).
 
 ## Gaps and caveats
 
 - The bulk tables bypass the engine. Only 1M events took the full engine → export → Iceberg path.
-- There is one RustFS container. The hand-rolled catalog is durable in object storage, but crash and recovery of the catalog host were not fault-tested (only concurrent-writer races). RustFS durability was not tested.
+- There is one RustFS container, and RustFS's own durability was not tested.
+- Catalog gaps:
+  - Credential vending on Cloudflare still needs the scoped temporary R2 credential minting described above.
+  - There is no snapshot expiration or data/manifest-file GC. The orphan sweep covers metadata JSON only. Snapshot expiration and data-file cleanup need manifest (Avro) reading, or client-side maintenance.
+  - Pointer chains grow forever, as the engine's commit chain does.
+  - Tokens are bearer HMAC tokens with no revocation list.
+  - The commit endpoint does not support PyIceberg's create-table transaction (`assert-create`); create through `POST /tables` first.
 - There is no Iceberg compaction or snapshot expiration. Idempotency scans all snapshots for the shard's last range, and that check would need the engine's `exportedSeq` (already in the chain) once snapshots expire.
 - **Not built yet:**
   - The export job is driven by `scripts/analytics.ts`. It is not a Queue or alarm job, and it does not GC exported SSTs.

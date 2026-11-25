@@ -64,7 +64,10 @@ for opt in ("SET enable_external_file_cache = false", "SET parquet_metadata_cach
     except Exception:
         pass
 con.execute("CREATE SECRET s3 (TYPE S3, KEY_ID 'slatelocal', SECRET 'slatelocalsecret', ENDPOINT '127.0.0.1:9100', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1')")
-con.execute(f"ATTACH 'warehouse' AS lake (TYPE ICEBERG, ENDPOINT '{os.environ.get('CATALOG_URI', 'http://slate-an-catalog:8181')}', AUTHORIZATION_TYPE 'none')")
+CAT = os.environ.get("CATALOG_URI", "http://slate-an-catalog:8181")
+con.execute(f"CREATE SECRET cat (TYPE ICEBERG, CLIENT_ID 'analyst', CLIENT_SECRET 'analyst-secret', OAUTH2_SERVER_URI '{CAT}/v1/oauth/tokens')")
+# ACCESS_DELEGATION_MODE none: use our S3 secret (through the counting proxy), not vended credentials.
+con.execute(f"ATTACH 'warehouse' AS lake (TYPE ICEBERG, ENDPOINT '{CAT}', SECRET cat, ACCESS_DELEGATION_MODE 'none')")
 T = f"lake.analytics.{name}"
 total = con.execute(f"SELECT count(*), min(timestamp), max(timestamp) FROM {T}").fetchone()
 teams = con.execute(f"SELECT team_id, count(*) c FROM {T} GROUP BY 1 ORDER BY c DESC").fetchall()

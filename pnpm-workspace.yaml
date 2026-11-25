@@ -2,6 +2,6 @@ packages: []
 overrides:
   "@effect/sql-d1": "4.1.4"
 allowBuilds:
-  cbor-extract: set this to true or false
   esbuild: true
   workerd: true
+  cbor-extract: false

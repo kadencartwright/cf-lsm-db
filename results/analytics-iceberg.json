@@ -1,36 +1,36 @@
 {
   "ingest": {
-    "events": 1000000,
-    "requests": 20003,
-    "eventsPerSec": 13441,
-    "ms": 74400,
+    "events": 20000,
+    "requests": 402,
+    "eventsPerSec": 13437,
+    "ms": 1488,
     "perShard": [
-      187603,
-      178861,
-      403033,
-      230503
+      3868,
+      3544,
+      7919,
+      4669
     ],
     "r2": {
       "get": 8,
       "rangeGet": 0,
       "head": 0,
-      "put": 4273,
-      "putIfAbsent": 4208,
+      "put": 54,
+      "putIfAbsent": 58,
       "putIfAbsentConflict": 0,
       "list": 8,
       "delete": 0,
       "deletedKeys": 0,
       "bytesRead": 0,
-      "bytesWritten": 1194546695,
-      "classA": 8489,
+      "bytesWritten": 11876973,
+      "classA": 120,
       "classB": 8
     },
-    "commits": 4145,
+    "commits": 58,
     "avgGroup": [
-      3.6,
-      3.5,
+      7.1,
+      7.1,
       8,
-      4.6
+      7.2
     ]
   },
   "export": {
@@ -38,53 +38,53 @@
       {
         "shard": 0,
         "from": 1,
-        "upTo": 3753,
-        "rows": 187603,
-        "tables": 14,
+        "upTo": 78,
+        "rows": 3868,
+        "tables": 1,
         "outcome": {
           "raceA": {
-            "status": "committed",
-            "snapshotId": "None",
-            "rows": 187603,
-            "attempts": 1,
-            "ms": 2535
-          },
-          "raceB": {
             "status": "already-committed",
             "snapshotId": "None",
             "rows": 0,
             "attempts": 2
           },
-          "rebaseRaceA": {
+          "raceB": {
             "status": "committed",
             "snapshotId": "None",
-            "rows": 187603,
+            "rows": 3868,
             "attempts": 1,
-            "ms": 2612
+            "ms": 2411
           },
-          "rebaseRaceB": {
+          "rebaseRaceA": {
             "status": "already-committed",
             "snapshotId": "None",
             "rows": 0,
             "attempts": 1,
             "rejectedBy": "catalog-guard"
+          },
+          "rebaseRaceB": {
+            "status": "committed",
+            "snapshotId": "None",
+            "rows": 3868,
+            "attempts": 1,
+            "ms": 2375
           }
         },
-        "exportedSeq": 3753
+        "exportedSeq": 78
       },
       {
         "shard": 1,
         "from": 1,
-        "upTo": 3578,
-        "rows": 178861,
-        "tables": 13,
+        "upTo": 71,
+        "rows": 3544,
+        "tables": 1,
         "outcome": {
           "first": {
             "status": "committed",
             "snapshotId": "None",
-            "rows": 178861,
+            "rows": 3544,
             "attempts": 1,
-            "ms": 1557
+            "ms": 1595
           },
           "rerunAfterLostRecord": {
             "status": "already-committed",
@@ -93,46 +93,46 @@
             "attempts": 1
           }
         },
-        "exportedSeq": 3578
+        "exportedSeq": 71
       },
       {
         "shard": 2,
         "from": 1,
-        "upTo": 8061,
-        "rows": 403033,
-        "tables": 29,
+        "upTo": 159,
+        "rows": 7919,
+        "tables": 1,
         "outcome": {
           "single": {
             "status": "committed",
             "snapshotId": "None",
-            "rows": 403033,
+            "rows": 7919,
             "attempts": 1,
-            "ms": 1512
+            "ms": 1582
           }
         },
-        "exportedSeq": 8061
+        "exportedSeq": 159
       },
       {
         "shard": 3,
         "from": 1,
-        "upTo": 4611,
-        "rows": 230503,
-        "tables": 17,
+        "upTo": 94,
+        "rows": 4669,
+        "tables": 1,
         "outcome": {
           "single": {
             "status": "committed",
             "snapshotId": "None",
-            "rows": 230503,
+            "rows": 4669,
             "attempts": 1,
-            "ms": 1611
+            "ms": 1630
           }
         },
-        "exportedSeq": 4611
+        "exportedSeq": 94
       }
     ],
     "r2Reads": {
       "get": 0,
-      "rangeGet": 703,
+      "rangeGet": 18,
       "head": 0,
       "put": 0,
       "putIfAbsent": 4,
@@ -140,39 +140,39 @@
       "list": 0,
       "delete": 0,
       "deletedKeys": 0,
-      "bytesRead": 615644537,
-      "bytesWritten": 880,
+      "bytesRead": 12320054,
+      "bytesWritten": 865,
       "classA": 4,
-      "classB": 703
+      "classB": 18
     }
   },
   "verify": {
-    "rows": 1000000,
-    "distinct": 1000000,
+    "rows": 20000,
+    "distinct": 20000,
     "perShard": [
-      187603,
-      178861,
-      403033,
-      230503
+      3868,
+      3544,
+      7919,
+      4669
     ],
     "snapshots": 4,
-    "expected": 1000000,
+    "expected": 20000,
     "expectedPerShard": [
-      187603,
-      178861,
-      403033,
-      230503
+      3868,
+      3544,
+      7919,
+      4669
     ],
     "exactlyOnce": true
   },
   "kvBaseline": {
     "query": "trends_pageviews_daily_30d (KV scan, team 1)",
-    "ms": 115225,
-    "rowsScanned": 233696,
+    "ms": 2636,
+    "rowsScanned": 4625,
     "days": 31,
     "r2": {
       "get": 0,
-      "rangeGet": 32079,
+      "rangeGet": 636,
       "head": 0,
       "put": 0,
       "putIfAbsent": 0,
@@ -180,10 +180,10 @@
       "list": 0,
       "delete": 0,
       "deletedKeys": 0,
-      "bytesRead": 146662503,
+      "bytesRead": 2901947,
       "bytesWritten": 0,
       "classA": 0,
-      "classB": 32079
+      "classB": 636
     }
   },
   "query_events_e2e_20000_mwvi03fs": {
@@ -1343,9 +1343,9 @@
     }
   },
   "rebaseRace": {
-    "rows": 187603,
+    "rows": 3868,
     "snapshots": 1,
-    "expectedRows": 187603,
+    "expectedRows": 3868,
     "exactlyOnce": true
   },
   "query_events_e2e_20000_mwvk8ymc": {
@@ -1803,5 +1803,278 @@
         "sample": "[(544, 0, 0)]"
       }
     ]
+  },
+  "query_events_e2e_20000_mwvl3g24": {
+    "summary": {
+      "setupS3": {
+        "requests": 506,
+        "gets": 506,
+        "bytes": 3096426
+      },
+      "table": "events_e2e_20000_mwvl3g24",
+      "rows": 20000,
+      "teams": 100,
+      "bigTeam": {
+        "team": 1,
+        "events": 4625
+      },
+      "medianTeam": {
+        "team": 49,
+        "events": 63
+      }
+    },
+    "size": {
+      "dataFiles": 155,
+      "dataBytes": 1687833,
+      "metadataFiles": 14,
+      "metadataBytes": 103655
+    },
+    "queries": [
+      {
+        "table": "events_e2e_20000_mwvl3g24",
+        "team": "big",
+        "teamEvents": 4625,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 1383.5,
+            "s3Bytes": 580771,
+            "s3Requests": 129
+          },
+          {
+            "ms": 1323.3,
+            "s3Bytes": 580771,
+            "s3Requests": 129
+          },
+          {
+            "ms": 2176.1,
+            "s3Bytes": 580771,
+            "s3Requests": 129
+          }
+        ],
+        "resultRows": 31,
+        "sample": "[(datetime.datetime(2026, 9, 21, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 25), (datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 48), (datetime.datetime(2026, 9, 23, 0, 0, tzinfo="
+      },
+      {
+        "table": "events_e2e_20000_mwvl3g24",
+        "team": "big",
+        "teamEvents": 4625,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 1154.8,
+            "s3Bytes": 206006,
+            "s3Requests": 37
+          },
+          {
+            "ms": 107.7,
+            "s3Bytes": 206006,
+            "s3Requests": 37
+          },
+          {
+            "ms": 1109.3,
+            "s3Bytes": 206006,
+            "s3Requests": 37
+          }
+        ],
+        "resultRows": 8,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 18), (datetime.datetime(2026, 10, 15, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 62), (datetime.datetime(2026, 10, 16, 0, 0, tzin"
+      },
+      {
+        "table": "events_e2e_20000_mwvl3g24",
+        "team": "big",
+        "teamEvents": 4625,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 246,
+            "s3Bytes": 654084,
+            "s3Requests": 98
+          },
+          {
+            "ms": 204.9,
+            "s3Bytes": 654084,
+            "s3Requests": 98
+          },
+          {
+            "ms": 1207.8,
+            "s3Bytes": 654084,
+            "s3Requests": 98
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Chrome', 795), ('Mobile Safari', 793), ('Edge', 761)]"
+      },
+      {
+        "table": "events_e2e_20000_mwvl3g24",
+        "team": "big",
+        "teamEvents": 4625,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 376.4,
+            "s3Bytes": 615540,
+            "s3Requests": 129
+          },
+          {
+            "ms": 2187.2,
+            "s3Bytes": 615540,
+            "s3Requests": 129
+          },
+          {
+            "ms": 648.9,
+            "s3Bytes": 615540,
+            "s3Requests": 129
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(1820, 0, 0)]"
+      },
+      {
+        "table": "events_e2e_20000_mwvl3g24",
+        "team": "median",
+        "teamEvents": 63,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 2082.1,
+            "s3Bytes": 1514506,
+            "s3Requests": 309
+          },
+          {
+            "ms": 2048.5,
+            "s3Bytes": 1514506,
+            "s3Requests": 309
+          },
+          {
+            "ms": 2046.5,
+            "s3Bytes": 1514506,
+            "s3Requests": 309
+          }
+        ],
+        "resultRows": 17,
+        "sample": "[(datetime.datetime(2026, 9, 22, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1), (datetime.datetime(2026, 9, 23, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1), (datetime.datetime(2026, 9, 25, 0, 0, tzinfo=<S"
+      },
+      {
+        "table": "events_e2e_20000_mwvl3g24",
+        "team": "median",
+        "teamEvents": 63,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 2134,
+            "s3Bytes": 446610,
+            "s3Requests": 83
+          },
+          {
+            "ms": 2089.7,
+            "s3Bytes": 446610,
+            "s3Requests": 83
+          },
+          {
+            "ms": 2048.4,
+            "s3Bytes": 446610,
+            "s3Requests": 83
+          }
+        ],
+        "resultRows": 4,
+        "sample": "[(datetime.datetime(2026, 10, 14, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1), (datetime.datetime(2026, 10, 17, 0, 0, tzinfo=<StaticTzInfo 'Etc/UTC'>), 1), (datetime.datetime(2026, 10, 18, 0, 0, tzinfo"
+      },
+      {
+        "table": "events_e2e_20000_mwvl3g24",
+        "team": "median",
+        "teamEvents": 63,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 1280.2,
+            "s3Bytes": 1547171,
+            "s3Requests": 281
+          },
+          {
+            "ms": 2090.5,
+            "s3Bytes": 1547171,
+            "s3Requests": 281
+          },
+          {
+            "ms": 1238.4,
+            "s3Bytes": 1547171,
+            "s3Requests": 281
+          }
+        ],
+        "resultRows": 6,
+        "sample": "[('Firefox', 16), ('Chrome iOS', 12), ('Chrome', 10)]"
+      },
+      {
+        "table": "events_e2e_20000_mwvl3g24",
+        "team": "median",
+        "teamEvents": 63,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 2090.3,
+            "s3Bytes": 1630011,
+            "s3Requests": 405
+          },
+          {
+            "ms": 2111.1,
+            "s3Bytes": 1630011,
+            "s3Requests": 405
+          },
+          {
+            "ms": 1280,
+            "s3Bytes": 1630011,
+            "s3Requests": 405
+          }
+        ],
+        "resultRows": 1,
+        "sample": "[(19, 0, 0)]"
+      }
+    ]
+  },
+  "authCheck": {
+    "table": "events_e2e_20000_mwvl3g24",
+    "readOnlyWriteBlocked": true,
+    "badSecretRefused": true,
+    "vendedConfigKeys": [
+      "s3.access-key-id",
+      "s3.endpoint",
+      "s3.path-style-access",
+      "s3.region",
+      "s3.secret-access-key"
+    ],
+    "vendedScanRows": 1000,
+    "duckdbVendedCount": 20000
+  },
+  "catalogCrash": {
+    "table": "crash_mwvl5tst",
+    "workers": 6,
+    "ranges": 40,
+    "kills": [
+      {
+        "kill": 1,
+        "rangesDoneBeforeKill": 2
+      },
+      {
+        "kill": 2,
+        "rangesDoneBeforeKill": 5
+      },
+      {
+        "kill": 3,
+        "rangesDoneBeforeKill": 8
+      }
+    ],
+    "committed": 240,
+    "alreadyCommitted": 0,
+    "rangesWithErrors": 53,
+    "retriesTotal": 989,
+    "verify": {
+      "rows": 2400,
+      "distinct": 2400,
+      "expected": 2400,
+      "snapshots": 240,
+      "expectedSnapshots": 240,
+      "exactlyOnce": true
+    }
   }
 }
