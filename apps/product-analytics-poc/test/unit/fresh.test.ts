@@ -90,6 +90,20 @@ describe("fresh query: Iceberg snapshot ∪ DB tail at a pinned per-shard cut", 
     console.log(JSON.stringify({ measurement: "fresh-query-cuts", cuts: stats.slice(0, 6) }));
   });
 
+  it("person_id applies identity overrides: unique persons < unique distinct_ids after merges", async () => {
+    const w = await world(false);
+    const rows = [...events(200, 7)].map((x, i) => ({ ...x, team_id: 9, distinct_id: `d${i % 10}` }));
+    for (const r of rows) await w.e.write([{ kind: "put", key: utf8(eventKey(9, r.timestamp, r.uuid)), value: utf8(JSON.stringify(r)) }]);
+    await w.e.flush();
+    while (await exportEvents(w.port, w.store, w.appender, { tuning: { maxSeqs: 50 } }));
+    // d1..d4 → person:d0, d6 → person:d5 (as the identity materializer would have derived)
+    const overrides = [["d0", "d0"], ["d1", "d0"], ["d2", "d0"], ["d3", "d0"], ["d4", "d0"], ["d5", "d5"], ["d6", "d5"]].map(([d, g]) => ({ distinct_id: d!, person_id: `person:${g}` }));
+    const fq = new FreshQuery({ tail: engineTailPort([w.e]), catalog: w.client, appender: w.appender, store: w.store, keyFor, compute: duckCompute(w.store, keyFor), shardOf: () => 0, identity: { overrides: async () => ({ rows: overrides, watermark: 42 }) } });
+    const r = await fq.team(9, "SELECT count(DISTINCT distinct_id) ids, count(DISTINCT person_id) persons, count(*) n FROM events");
+    expect(r.rows[0]).toMatchObject({ ids: 10, persons: 5, n: 200 }); // {d0..d4}, {d5,d6}, d7, d8, d9
+    expect(r.identity).toEqual({ overrides: 7, watermark: 42 });
+  });
+
   it("a query holding its cut keeps tail rows that export + eviction would otherwise drop", async () => {
     const w = await world(true);
     const rows = [...events(60, 99)].map((x) => ({ ...x, team_id: 5 }));

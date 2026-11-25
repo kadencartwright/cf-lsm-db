@@ -5,22 +5,48 @@
  * lake-compute container uses to reach this Worker's R2.
  */
 import { describe, expect, it } from "vitest";
-import { call, E, SELF } from "./helpers.ts";
+import { call, E, SELF, until } from "./helpers.ts";
 
 const BUCKET = "slate-analytics-data";
 const sig = (key: string) => ({ authorization: `AWS4-HMAC-SHA256 Credential=${key}/20261125/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00` });
 const s3 = (method: string, path: string, key = "test-gateway-key", headers: Record<string, string> = {}, body?: Uint8Array) => SELF.fetch(`http://slate/__lake-s3/${path}`, { method, headers: { ...sig(key), ...headers }, body });
 
-describe("identity in the Worker", () => {
-  it("links are transitive, idempotent and resolve to the smallest distinct_id", async () => {
-    for (const [a, b] of [["zed", "mia"], ["mia", "ana"], ["zed", "ana"], ["bob", "cy"]]) expect((await call("POST", "/analytics/v1/identify", { team: 42, a, b }, "test-writer")).status).toBe(200);
-    const person = async (d: string) => (await call("GET", `/analytics/v1/person?team=42&distinct_id=${d}`, undefined, "test-reader")).body.person;
-    expect(await person("zed")).toBe("person:ana");
-    expect(await person("mia")).toBe("person:ana");
-    expect(await person("cy")).toBe("person:bob");
-    expect(await person("solo")).toBe("person:solo");
-    expect((await call("GET", "/analytics/v1/person?team=43&distinct_id=zed", undefined, "test-reader")).body.person).toBe("person:zed");
-    expect((await call("POST", "/analytics/v1/identify", { team: 42, a: "x", b: "y" }, "test-reader")).status).toBe(403);
+describe("identity in the Worker (option B, materialized per shard)", () => {
+  const person = async (team: number, d: string) => (await call("GET", `/analytics/v1/person?team=${team}&distinct_id=${encodeURIComponent(d)}`, undefined, "test-reader")).body;
+  const settle = async (team: number) => {
+    // Applied automatically by the materializer's alarm; wait until it has caught up with the shard.
+    await until(() => call("GET", `/analytics/v1/identity?team=${team}`, undefined, "test-reader"), (r) => r.body.watermark >= r.body.lastSeq - 0 && r.body.materializer.lastError === null, 20_000).catch(async () => (await call("POST", `/analytics/v1/identity-drain?team=${team}`)).body);
+  };
+  it("identify / alias: stable ids (the anonymous id names the person; later ids join it), team-scoped", async () => {
+    expect((await call("POST", "/analytics/v1/identify", { team: 42, anon: "anon-1", user: "ana@x" }, "test-writer")).status).toBe(200);
+    expect((await call("POST", "/analytics/v1/alias", { team: 42, a: "anon-2", b: "ana@x" }, "test-writer")).status).toBe(200);
+    expect((await call("POST", "/analytics/v1/alias", { team: 42, a: "aaa-small", b: "anon-2" }, "test-writer")).status).toBe(200);
+    // the same fact again is a no-op (facts are write-once)
+    expect((await call("POST", "/analytics/v1/identify", { team: 42, anon: "anon-1", user: "ana@x" }, "test-writer")).body.written).toBe(0);
+    await settle(42);
+    for (const d of ["anon-1", "anon-2", "ana@x", "aaa-small"]) expect((await person(42, d)).person).toBe("person:anon-1");
+    expect((await person(42, "solo")).person).toBe("person:solo");
+    expect((await person(43, "ana@x")).person).toBe("person:ana@x");
+  });
+  it("guards: junk ids 400; two identified persons 409 unless forced; unmerge splits", async () => {
+    expect((await call("POST", "/analytics/v1/identify", { team: 44, anon: "null", user: "u" }, "test-writer")).status).toBe(400);
+    expect((await call("POST", "/analytics/v1/identify", { team: 44, anon: "d1", user: "u1" }, "test-writer")).status).toBe(200);
+    expect((await call("POST", "/analytics/v1/identify", { team: 44, anon: "d2", user: "u2" }, "test-writer")).status).toBe(200);
+    await settle(44);
+    const m = await call("POST", "/analytics/v1/merge", { team: 44, a: "d1", b: "d2" }, "test-writer");
+    expect(m.status).toBe(409);
+    expect((await call("POST", "/analytics/v1/merge", { team: 44, a: "d1", b: "d2", force: true }, "test-writer")).status).toBe(200);
+    await settle(44);
+    expect((await person(44, "u2")).person).toBe("person:d1"); // d1's group is older
+    expect((await call("POST", "/analytics/v1/unmerge", { team: 44, a: "d1", b: "d2" }, "test-writer")).status).toBe(403);
+    expect((await call("POST", "/analytics/v1/unmerge", { team: 44, a: "d1", b: "d2" }, "test-admin")).status).toBe(200);
+    await settle(44);
+    expect((await person(44, "u2")).person).toBe("person:d2");
+    expect((await person(44, "u1")).person).toBe("person:d1");
+    const st = (await call("GET", "/analytics/v1/identity?team=44", undefined, "test-reader")).body;
+    expect(st.materializer.applied).toBeGreaterThanOrEqual(3);
+    expect(st.parked).toEqual([]);
+    void E;
   });
 });
 

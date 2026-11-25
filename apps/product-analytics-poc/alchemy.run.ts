@@ -8,7 +8,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import { topology as t } from "./infra/topology.ts";
-import type { ExportCoordinator, IcebergCatalogDO, LayoutCompactor, ShardOwner } from "./src/worker.ts";
+import type { ExportCoordinator, IcebergCatalogDO, IdentityMaterializer, LayoutCompactor, ShardOwner } from "./src/worker.ts";
 
 if (process.env.SLATE_LOCAL_ONLY !== "1") throw new Error("the analytics POC is local-only: start it with `pnpm dev` (alchemy dev under the local launcher); deploy is not supported.");
 
@@ -21,6 +21,7 @@ export const Shard = Cloudflare.DurableObject<ShardOwner>(t.durable.className, {
 export const Catalog = Cloudflare.DurableObject<IcebergCatalogDO>(t.catalog.className, { className: t.catalog.className });
 export const Exporter = Cloudflare.DurableObject<ExportCoordinator>(t.exporter.className, { className: t.exporter.className });
 export const Compactor = Cloudflare.DurableObject<LayoutCompactor>(t.compactor.className, { className: t.compactor.className });
+export const IdentityDO = Cloudflare.DurableObject<IdentityMaterializer>(t.identity.className, { className: t.identity.className });
 
 export const Api = Cloudflare.Worker("AnalyticsApi", {
   name: `${t.worker}-${instance}`,
@@ -34,6 +35,7 @@ export const Api = Cloudflare.Worker("AnalyticsApi", {
     [t.catalog.binding]: Catalog,
     [t.exporter.binding]: Exporter,
     [t.compactor.binding]: Compactor,
+    [t.identity.binding]: IdentityDO,
     CATALOG_WAREHOUSE: `s3://${t.bucket.name}-${instance}`,
     SHARD_COUNT: String(t.shardCount),
     SLATE_CONFIG: process.env.SLATE_CONFIG ?? "{}",

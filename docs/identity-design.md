@@ -1,12 +1,8 @@
-# Identity merging: design (for review, not implemented)
+# Identity merging: design
 
-**Status**
-
-- This document comes before any code.
-- **The person-id model is an open decision:** see
-  [Decision: how person ids are chosen](#decision-how-person-ids-are-chosen).
-- Everything else here (facts, guards, materializer, queries, API) is shared by
-  all three options. Where an option changes a part, that is noted.
+**Status:** option B implemented. See [Implementation (option B)](#implementation-option-b)
+for where the code differs from the proposal below. The proposal and the
+A/B/C comparison are kept as the record of the decision.
 
 ## Where it stands (`apps/product-analytics-poc/src/identity.ts`)
 
@@ -275,3 +271,167 @@ later, by having the query apply unmaterialized facts from the tail.
 3. Is 1,000 ids a sensible default group cap?
 4. Should `identify` be refused or parked when the anonymous side is already
    identified, given PostHog's "already identified" rule?
+
+## Implementation (option B)
+
+Code:
+
+- `apps/product-analytics-poc/src/identity.ts`: facts, the pure `applyFacts`
+  rule engine, guards, point reads.
+- `src/identity-materializer.ts`: the `IdentityMaterializer` Durable Object.
+- `src/worker.ts`: routes.
+- `src/fresh-query.ts`: `person_id`.
+
+### Changes from the proposal, forced by the tests
+
+**1. Facts are append-only and write-once.**
+
+- A pair's operations are numbered facts: `pid:<team>/edge/<min>\0<max>\0<gen>`
+  holding `{"op": "link"|"unlink"|"force", "p": primary, "f": force?}`.
+- Unmerge is an `unlink` fact, not a delete. Releasing a parked link is a
+  `force` fact.
+
+The proposal deleted the link key on unmerge and rewrote it for force, which
+caused two problems:
+
+- **Eviction stalled.** A consumer can only safely read deletes and rewrites
+  if its cursor pins the shard's change history. That pin applies to every
+  key on the shard, so a lagging identity cursor held back event eviction
+  (the export workerd test caught this).
+- **History moved.** A rewritten link changes its position in the log, which
+  broke stability and rebuild equality (the property tests caught this).
+
+With write-once facts:
+
+- compaction always keeps each key's single version, so the identity cursor is
+  registered with `pinsChanges: false`, and the materializer never holds back
+  export, eviction or anything else;
+- **rebuilding from the stored facts reproduces the live state exactly,
+  unmerges included**, because every fact survives.
+
+**2. Exact replay.**
+
+- Each team's derived state carries `~wm`, the highest fact seq applied,
+  written in the same atomic batch.
+- A replayed range (crash between the batch and the cursor advance) is skipped
+  fact by fact. This holds even past the engine's request-dedupe window.
+- Facts written in one batch share a seq (`identify` writes the link and the
+  identified marker together), so the check compares against the watermark as
+  committed *before* the application.
+
+**3. Change reads are paged on whole keys.** The engine's `changes()` resumes
+*after* a key, so the materializer drops a key whose versions straddle a page
+end and re-reads it on the next page.
+
+**4. Flush on poke.** A consumer only sees flushed versions. When identity
+routes have poked the materializer and the shard has unflushed writes, it asks
+the shard to flush. Otherwise merges would wait for the idle flush (60 s by
+default).
+
+### Exactly what the rule does
+
+**Facts are applied in seq order.** Within one seq, facts are applied in key
+order, so a pair fact comes before `idf`.
+
+**Merges (`link`)**
+
+- The older group (lower founding seq) keeps its id.
+- An id never linked before adopts the existing group's id.
+- Two never-linked ids form a group named after the primary side (`identify`:
+  the anonymous id; `alias` / `merge`: `a`).
+
+**Guards** park instead of applying; the parked link shows on
+`GET /analytics/v1/identity`.
+
+| guard | when it parks |
+|---|---|
+| identified | both groups contain an identified id, without `force` |
+| size | the merged group would exceed `IDENTITY_MAX_GROUP` (default 1,000) |
+| junk | a junk id is involved |
+
+A `force` fact retries a parked link without the identified guard; the size
+cap still applies.
+
+**Unmerge (`unlink`)** rebuilds the group from its remaining applied links,
+from singletons in seq order: the founder's side keeps the id. Parked links
+stay parked.
+
+**Duplicate links:** a `link` on a pair that is already linked or parked is a
+no-op, so a pair keeps its original position in the log.
+
+**Questions the proposal left open, as implemented**
+
+| question | behaviour |
+|---|---|
+| auto-apply parked links? | no; a `force` (or an admin action) is needed |
+| group cap | 1,000 (`IDENTITY_MAX_GROUP`) |
+| `identify` whose anonymous side already belongs to an identified person | parked as an identified-identified merge, like a `merge` without `force` |
+
+### Routes
+
+| route | role | behaviour |
+|---|---|---|
+| `POST /analytics/v1/identify` `{team, anon, user}` (or `{a, b}`) | write | adds `link` and `idf(user)` if not already linked |
+| `POST /analytics/v1/alias` `{team, a, b}` | write | adds `link` |
+| `POST /analytics/v1/merge` `{team, a, b, force?}` | write | adds `link`, or `force` when the pair is parked |
+| `POST /analytics/v1/unmerge` `{team, a, b}` | admin | adds `unlink` |
+| `GET /analytics/v1/person` | read | one point read, plus the identity watermark |
+| `GET /analytics/v1/identity?team=` | read | materializer status, watermark, parked links |
+
+- The Worker checks junk ids (400) and the guards (409) before writing.
+- The materializer re-checks the guards: two concurrent requests can each pass
+  the Worker's check and only together break a guard; the materializer parks
+  that link.
+
+### Queries
+
+- `events.person_id = COALESCE(override, 'person:' || distinct_id)`, with the
+  overrides sent as a third source.
+- The result reports `identity: {overrides, watermark}`.
+
+### Verified
+
+**Unit tests (14):**
+
+- rule cases: stable ids, older group wins, guards, force, unmerge split,
+  same-seq batch;
+- property tests on random histories:
+  - chunked application with random crash-replays equals one pass;
+  - a rebuild from the stored facts (unmerges included) equals live state;
+  - a surviving person's id never changes, and an id is retired only by merging
+    into an older person;
+- `person_id` in fresh queries (a DuckDB stand-in runs the SQL).
+
+**Workerd tests:** stable ids through `identify` and `alias`, team scoping,
+write-once duplicates, junk ids 400, identified-identified 409, force, admin
+unmerge, materializer status.
+
+**End to end (`pnpm demo`, with the real Rust container):**
+
+- three captured users of one team merged (`identify` + 2 `alias`);
+- unique persons dropped by exactly 2 (2,357 → 2,355) while unique
+  distinct_ids stayed the same;
+- the merge was visible to queries **221 ms** after the `identify` call
+  (local: flush plus one materializer step);
+- the junk id was refused.
+
+### Remaining limitations
+
+**Concurrent conflicting operations on one pair.** Two requests that both read
+gen N write the same key `gen N+1`. That key then has two versions, and
+compaction may keep only the newer before the materializer reads it. The
+outcome is the newer operation, as if the requests had been serialized that way.
+
+**Overrides are sent inline with each query.**
+
+- This is fine while a team's merged ids are moderate; it was 4 rows in the
+  demo, and was not measured at scale.
+- Past that, export them as an Iceberg table and join them as Parquet (see
+  Queries above).
+
+**No person properties yet** (sketched above).
+
+**Identity freshness is not read-your-writes.** Queries see merges up to the
+materializer watermark, typically a fraction of a second. Applying
+unmaterialized facts at query time (in-memory over the overrides) would close
+the gap and is not built.

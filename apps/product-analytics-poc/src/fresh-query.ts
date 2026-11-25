@@ -22,6 +22,11 @@
  * Different shards are cut independently; a query spanning shards sees each
  * shard at its own cut.
  *
+ * Identity: `events.person_id` = the person of the row's distinct_id, from the
+ * team's derived overrides (docs/identity-design.md, option B) as of the
+ * identity materializer's watermark (reported in the result); ids never linked
+ * are their own person (`person:<distinct_id>`).
+ *
  * SQL dialect: DataFusion (lake-compute). `setup` statements run first in the
  * same session, after the `events` view exists — e.g. CREATE TABLE … AS SELECT
  * to scan a CTE that the main query uses several times only once.
@@ -46,7 +51,14 @@ export interface FreshResult {
   coldFilesPruned: number;
   coldBytes: number;
   compute: { ms: number; s3Requests: number; s3Bytes: number };
+  identity: { overrides: number; watermark: number | null };
 }
+
+/** Person overrides for a team: distinct_id → person id, only for linked ids. */
+export interface IdentityPort {
+  overrides(team: number): Promise<{ rows: { distinct_id: string; person_id: string }[]; watermark: number | null }>;
+}
+const OVERRIDES_SCHEMA = { type: "struct", "schema-id": 0, fields: [{ id: 1, name: "distinct_id", required: true, type: "string" }, { id: 2, name: "person_id", required: true, type: "string" }] };
 
 const TEAM_FIELD_ID = 2;
 const int4 = (b: Uint8Array | undefined) => (b ? new DataView(b.buffer, b.byteOffset, 4).getInt32(0, true) : null);
@@ -63,6 +75,7 @@ export class FreshQuery {
       keyFor: (uri: string) => string;
       compute: LakeCompute;
       shardOf: (team: number) => number;
+      identity?: IdentityPort;
       table?: string;
     },
   ) {}
@@ -105,12 +118,16 @@ export class FreshQuery {
         if (!page.more || !page.items.length) break;
         after = page.items[page.items.length - 1]!.key;
       }
+      const ident = this.o.identity ? await this.o.identity.overrides(team) : { rows: [], watermark: null };
       const view = `CREATE VIEW events AS
-        SELECT * FROM cold_events WHERE team_id = ${team} AND _shard = ${shard} AND _seq <= ${upTo}
-        UNION ALL SELECT * FROM tail_events WHERE _seq > ${W} AND _seq <= ${pin.seq}`;
+        SELECT e.*, COALESCE(o.person_id, 'person:' || e.distinct_id) AS person_id FROM (
+          SELECT * FROM cold_events WHERE team_id = ${team} AND _shard = ${shard} AND _seq <= ${upTo}
+          UNION ALL SELECT * FROM tail_events WHERE _seq > ${W} AND _seq <= ${pin.seq}
+        ) e LEFT JOIN person_overrides o ON e.distinct_id = o.distinct_id`;
       const r = await this.o.compute.query(sql, [
         { name: "cold_events", schema: SOURCE_SCHEMA, parquetPaths: relevant.map((f) => f.path), parquetSizes: relevant.map((f) => f.bytes) },
         { name: "tail_events", schema: SOURCE_SCHEMA, rows: tail },
+        { name: "person_overrides", schema: OVERRIDES_SCHEMA, rows: ident.rows },
       ], [view, ...setup]);
       return {
         columns: r.columns,
@@ -121,6 +138,7 @@ export class FreshQuery {
         coldFilesPruned: files.length - relevant.length,
         coldBytes: relevant.reduce((a, f) => a + f.bytes, 0),
         compute: { ms: Math.round(r.stats.ms), s3Requests: r.stats.io.getRequests + r.stats.io.headRequests, s3Bytes: r.stats.io.getBytes },
+        identity: { overrides: ident.rows.length, watermark: ident.watermark },
       };
     } finally {
       await this.o.tail.release(shard, pin.id).catch(() => undefined);

@@ -16,7 +16,8 @@
 | DB compaction merge (validated and installed by the owner) | Queue consumer, same Worker |
 | Engine HTTP API with bearer-token roles | host Worker |
 | Iceberg REST catalog: OAuth2, scopes, revocation, commits, query leases, expiry, file cleanup, pointer reclamation, credential vending | `IcebergCatalogDO` |
-| Capture and identify; person resolution (`GET /analytics/v1/person`) | analytics Worker over shard RPCs (`identity.ts`) |
+| Capture; identity facts (identify, alias, merge, unmerge) with guard pre-checks; person point reads | analytics Worker over shard RPCs (`identity.ts`) |
+| Identity materialization (option B): facts → stable person ids and overrides, in commit order | `IdentityMaterializer` DO, one per shard (`identity-materializer.ts`) |
 | Continuous export: Parquet via Rust→wasm inside the DO, manifests, guarded commit, cursor | `ExportCoordinator` DO |
 | Tail eviction | engine compaction under an opt-in retention policy |
 | **Fresh-query orchestration** (`POST /analytics/v1/query`): catalog lease, DB snapshot pin, watermark, manifest pruning, tail read | analytics Worker (`fresh-query.ts`) |

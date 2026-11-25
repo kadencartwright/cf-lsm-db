@@ -156,15 +156,35 @@ async function computePart(all: ReturnType<typeof events> extends Iterable<infer
   const ryw = (await api("POST", "/analytics/v1/query", { team: teams[0], sql: SQL, receipts: [rc.body] })).body;
   const rywOk = ryw.rows[0].n === expected.get(teams[0]!)! + 300;
   show("read-your-writes (300 just-captured events)", { n: ryw.rows[0].n, expected: expected.get(teams[0]!)! + 300, tailRows: ryw.cuts[0].tailRows, ok: rywOk });
-  await api("POST", "/analytics/v1/identify", { team: teams[0], a: "anon-1", b: "user-9" }, "demo-writer");
-  const person = (await api("GET", `/analytics/v1/person?team=${teams[0]}&distinct_id=user-9`)).body.person;
+  // Identity (option B): merge real users of team[0]; unique persons must drop by exactly the merges.
+  const team0 = teams[0]!;
+  const ids = [...new Set(all.filter((_, i) => teams[Math.floor(i / 50) % teams.length] === team0).map((e) => e.distinct_id))];
+  const PERSONS = "SELECT count(DISTINCT distinct_id) ids, count(DISTINCT person_id) persons FROM events";
+  const p0 = (await api("POST", "/analytics/v1/query", { team: team0, sql: PERSONS })).body.rows[0];
+  const [x, y, z] = ids as [string, string, string];
+  const ti = performance.now();
+  if ((await api("POST", "/analytics/v1/identify", { team: team0, anon: x, user: `login-${x}` }, "demo-writer")).status !== 200) throw new Error("identify failed");
+  await api("POST", "/analytics/v1/alias", { team: team0, a: y, b: `login-${x}` }, "demo-writer");
+  await api("POST", "/analytics/v1/alias", { team: team0, a: z, b: y }, "demo-writer");
+  const refused = (await api("POST", "/analytics/v1/identify", { team: team0, anon: "undefined", user: x }, "demo-writer")).status;
+  let person = "";
+  for (;;) {
+    person = (await api("GET", `/analytics/v1/person?team=${team0}&distinct_id=${encodeURIComponent(z)}`)).body.person;
+    if (person === `person:${x}`) break;
+    if (performance.now() - ti > 30_000) throw new Error(`identity not materialized: ${person}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const mergeVisibleMs = Math.round(performance.now() - ti);
+  const p1 = (await api("POST", "/analytics/v1/query", { team: team0, sql: PERSONS })).body;
+  const identityOk = p1.rows[0].ids === p0.ids && p1.rows[0].persons === p0.persons - 2 && refused === 400;
+  show("identity: 3 users merged (identify + 2 alias)", { idsBefore: p0.ids, personsBefore: p0.persons, personsAfter: p1.rows[0].persons, expected: p0.persons - 2, mergeVisibleMs, junkIdRefused: refused === 400, overrides: p1.identity.overrides, ok: identityOk });
   const same = JSON.stringify(before.trends) === JSON.stringify(after.trends) && JSON.stringify(before.funnel) === JSON.stringify(after.funnel);
   show("trends + funnel identical before/after compaction", same);
   res.before = before;
   res.compaction = { ...comp, totalDataFilesAfter: Number(head.summary["total-data-files"]) };
   res.after = after;
   res.readYourWrites = { n: ryw.rows[0].n, tailRows: ryw.cuts[0].tailRows, ok: rywOk };
-  res.person = person;
-  res.pass = before.ok && after.ok && rywOk && same && comp.partitions.length > 0 && comp.partitions.every((p: any) => p.commit === "committed") && person === "person:anon-1";
+  res.identity = { idsBefore: p0.ids, personsBefore: p0.persons, personsAfter: p1.rows[0].persons, mergeVisibleMs, person, ok: identityOk };
+  res.pass = before.ok && after.ok && rywOk && same && comp.partitions.length > 0 && comp.partitions.every((p: any) => p.commit === "committed") && identityOk;
   return res;
 }

@@ -50,7 +50,7 @@ describe("analytics host: automatic continuous export", () => {
     expect((await call("POST", "/admin/0/flush", undefined, "test-writer")).status).toBe(403);
     expect((await call("POST", "/test/0/clock", { offsetMs: 0 }, "test-writer")).status).toBe(403);
     // Identity facts share the shard but are never exported as events.
-    expect((await call("POST", "/analytics/v1/identify", { team: 12, a: "anon", b: "user" }, "test-writer")).status).toBe(200);
+    expect((await call("POST", "/analytics/v1/identify", { team: 12, anon: "anon-7f3", user: "user@12" }, "test-writer")).status).toBe(200);
     // Arm the fault first: the next step that commits crashes right after its catalog commit.
     const shard = (await capture(12, 1, 2)).shard;
     await until(status, (x) => x.shards[shard].cursor === x.shards[shard].lastSeq);
