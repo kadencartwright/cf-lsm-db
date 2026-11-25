@@ -27,6 +27,7 @@ import { fromUtf8, utf8 } from "../core/bytes.ts";
 import type { SlateError } from "../core/errors.ts";
 import type { Op, Version } from "../core/types.ts";
 import { routingSegment, shardFor } from "../routing.ts";
+import { backoffMs, doStorage, singleFlight } from "./durable.ts";
 import { type Env, shardClient } from "./shard-owner.ts";
 
 /** Read access for `apply`: the latest committed values on this view's shard. */
@@ -84,72 +85,91 @@ export abstract class ViewRunner<E extends Env = Env, VE = never> extends Durabl
   /** Poll interval while recently poked (ms). */
   protected idleMs = 1000;
   private book: Book | null = null;
-  private running: Promise<boolean | "error"> | null = null;
+  private readonly storage = doStorage(this.ctx);
+  private readonly flight = singleFlight<boolean | "error">();
 
-  private async load(shard?: number): Promise<Book> {
-    this.book ??= (await this.ctx.storage.get<Book>("book")) ?? { shard: shard ?? -1, steps: 0, versions: 0, writes: 0, attempts: 0, lastError: null, pokedAt: 0 };
-    if (shard !== undefined) this.book.shard = shard;
-    return this.book;
+  private load(shard?: number) {
+    return Effect.gen({ self: this }, function* () {
+      this.book ??= (yield* this.storage.get<Book>("book")) ?? { shard: shard ?? -1, steps: 0, versions: 0, writes: 0, attempts: 0, lastError: null, pokedAt: 0 };
+      if (shard !== undefined) this.book.shard = shard;
+      return this.book;
+    });
   }
   private save() {
-    return this.ctx.storage.put("book", this.book);
+    return Effect.suspend(() => this.storage.put("book", this.book));
   }
 
   /** New data may be available on `shard`: make sure a step runs soon. */
-  async poke(shard: number) {
-    const b = await this.load(shard);
-    b.pokedAt = Date.now();
-    await this.save();
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 20);
-    return true;
+  poke(shard: number) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load(shard);
+        b.pokedAt = Date.now();
+        yield* this.save();
+        if ((yield* this.storage.getAlarm) === null) yield* this.storage.setAlarm(Date.now() + 20);
+        return true;
+      }),
+    );
   }
 
-  override async alarm() {
-    const b = await this.load();
-    if (b.shard < 0) return;
-    const r = await this.step();
-    if (r === "error") await this.ctx.storage.setAlarm(Date.now() + Math.min(60_000, 250 * 2 ** Math.min(b.attempts, 8)) * (0.75 + Math.random() / 2));
-    else if (r) await this.ctx.storage.setAlarm(Date.now() + 5);
-    else if (Date.now() - b.pokedAt < 60_000) await this.ctx.storage.setAlarm(Date.now() + this.idleMs);
+  override alarm() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load();
+        if (b.shard < 0) return;
+        const r = yield* this.step();
+        if (r === "error") yield* this.storage.setAlarm(Date.now() + backoffMs(b.attempts));
+        else if (r) yield* this.storage.setAlarm(Date.now() + 5);
+        else if (Date.now() - b.pokedAt < 60_000) yield* this.storage.setAlarm(Date.now() + this.idleMs);
+      }),
+    );
   }
 
   /** Apply everything committed so far (flushing as needed); bounded. */
-  async drain(shard: number, maxSteps = 100) {
-    const b = await this.load(shard);
-    b.pokedAt = Date.now();
-    for (let i = 0; i < maxSteps; i++) {
-      const r = await this.step();
-      if (r === "error") return { steps: i, error: this.book!.lastError };
-      if (!r) return { steps: i, error: null };
-    }
-    return { steps: maxSteps, error: null };
+  drain(shard: number, maxSteps = 100) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load(shard);
+        b.pokedAt = Date.now();
+        for (let i = 0; i < maxSteps; i++) {
+          const r = yield* this.step();
+          if (r === "error") return { steps: i, error: b.lastError };
+          if (!r) return { steps: i, error: null };
+        }
+        return { steps: maxSteps, error: null };
+      }),
+    );
   }
 
-  async status(): Promise<ViewStatus> {
-    const b = await this.load();
-    return { name: this.view().name, ...b, alarmAt: await this.ctx.storage.getAlarm() };
+  status(): Promise<ViewStatus> {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load();
+        return { name: this.view().name, ...b, alarmAt: yield* this.storage.getAlarm };
+      }),
+    );
   }
 
-  private step(): Promise<boolean | "error"> {
-    this.running ??= this.runStep().finally(() => (this.running = null));
-    return this.running;
-  }
-
-  private async runStep(): Promise<boolean | "error"> {
-    const b = await this.load();
-    const r = await Effect.runPromise(Effect.exit(this.stepEffect(b)));
-    if (r._tag === "Success") {
-      b.attempts = 0;
-      if (r.value) {
-        b.steps++;
-        b.lastError = null;
-      }
-    } else {
-      b.attempts++;
-      b.lastError = String(r.cause).slice(0, 2000);
-    }
-    await this.save();
-    return r._tag === "Success" ? r.value : "error";
+  /** One step (single flight); failures are recorded in the book and reported as "error". */
+  private step() {
+    return this.flight(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load();
+        const r = yield* Effect.exit(this.stepEffect(b));
+        if (r._tag === "Success") {
+          b.attempts = 0;
+          if (r.value) {
+            b.steps++;
+            b.lastError = null;
+          }
+        } else {
+          b.attempts++;
+          b.lastError = String(r.cause).slice(0, 2000);
+        }
+        yield* this.save();
+        return r._tag === "Success" ? r.value : "error";
+      }),
+    );
   }
 
   /** One batch: plan → ordered changes → apply → atomic writes + markers → advance. */

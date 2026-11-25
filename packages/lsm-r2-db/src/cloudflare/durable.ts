@@ -1,8 +1,9 @@
 /**
- * Small Effect helpers shared by this app's Durable Objects: storage access,
- * single-flight steps and retry backoff. DO RPC methods run these programs with
- * `Effect.runPromise`; step failures are recorded in the object's bookkeeping
- * (lastError) rather than thrown across RPC.
+ * Effect helpers for Durable Objects that run background steps (the ViewRunner,
+ * and hosts' own consumers): storage access, single-flight steps and retry
+ * backoff. DO RPC methods run these programs with `Effect.runPromise`; step
+ * failures are recorded in the object's bookkeeping (lastError) rather than
+ * thrown across RPC.
  */
 import { Effect, Fiber } from "effect";
 

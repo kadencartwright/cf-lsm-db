@@ -62,24 +62,34 @@ pnpm install --frozen-lockfile
 
 ## Public engine API (summary)
 
-```ts
-import { Database, MemStore, ShardEngine, SnapshotReader, readChanges, utf8 } from "@slate/lsm-r2-db";
-import { R2Store } from "@slate/lsm-r2-db/adapters/r2";      // or /adapters/s3, /adapters/memory
-import { createSlateHandler, ShardOwner } from "@slate/lsm-r2-db/cloudflare";
+Everything is Effect 4 (`effect@4.1.4`): operations return `Effect`s with typed,
+schema-backed errors (`SlateError`, `StorageError`), resources (engines, leases,
+read sessions) are scoped, and dependencies are services/layers
+(docs/effect-migration.md).
 
-const db = await Database.open({ store: new MemStore(), shards: 4 });
-await db.write([{ kind: "put", key: utf8("users/doc/1"), value: utf8("{}") }], "req-1"); // atomic, idempotent
-await db.get(utf8("users/doc/1"), minSeq);                    // read-your-writes via receipts
-await db.scanPrefix(utf8("users/doc/"), { limit: 100 });      // ordered, one consistent seq
-const snap = await db.snapshot(shard, ttlMs);                 // durable snapshot lease
-const s = await db.openRead(shard, { snapshotId: snap.id });  // leased R2-direct read session
+```ts
+import { Database, memStore, utf8 } from "@slate/lsm-r2-db";   // also r2Store / s3Store adapters
+import { createSlateHandler, ShardOwner, shardClient } from "@slate/lsm-r2-db/cloudflare";
+import { Effect } from "effect";
+
+const program = Effect.gen(function* () {
+  const db = yield* Database.open({ store: memStore(), shards: 4 });           // scoped
+  const r = yield* db.write([{ kind: "put", key: utf8("users/doc/1"), value: utf8("{}") }], "req-1"); // atomic, idempotent
+  yield* db.get(utf8("users/doc/1"), r.seq);                                    // read-your-writes via receipts
+  yield* db.scanPrefix(utf8("users/doc/"), { limit: 100 });                     // ordered, one consistent seq
+  const snap = yield* db.snapshot(r.shard, 60_000);                             // durable snapshot lease
+  const s = yield* db.openRead(r.shard, { snapshotId: snap.id });               // leased R2-direct read session (scoped)
+});
+Effect.runPromise(Effect.scoped(program));
 // ShardEngine (per shard): write/get/scan, createSnapshot/renew/release,
 //   acquireReadLease/renewReadLease/releaseReadLease, registerCursor/consumerPlan/advanceCursor/dropCursor,
 //   changes({from,to,prefix}), setRetentionPolicy/dropRetentionPolicy (opt-in),
 //   flush/checkpointNow/planCompaction/installCompaction/gc/reclaimHistory/maintain, status
+// Worker side: shardClient(env, shard).write(ops) — DO RPC as a typed Effect.
 ```
 
-Cloudflare hosts compose `createSlateHandler({ routes })` and export `ShardOwner`;
+Cloudflare hosts compose `createSlateHandler({ routes, passthrough })` (routes are
+`effect/http` `HttpRouter` layers) and export `ShardOwner`;
 the engine API (`/v1/batch`, `/v1/kv/<key>`, `/v1/scan`, `/v1/snapshots`, `/v1/leases`,
 `/v1/changes`, `/v1/published`, `/admin/<shard>/…`) requires a bearer token whose
 SHA-256 is listed in `SLATE_API_TOKENS` (roles read < write < admin; unset = all

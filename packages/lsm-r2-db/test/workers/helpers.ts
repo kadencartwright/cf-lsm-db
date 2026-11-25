@@ -12,10 +12,12 @@ import { FakeClock, smallConfig } from "../support/model.ts";
 export const E = env as unknown as Env;
 export const SELF = (exports as unknown as { default: Fetcher }).default;
 
-export const call = async (method: string, path: string, body?: unknown, token: string | null = "test-admin") => {
-  const r = await SELF.fetch(`http://slate${path}`, { method, headers: token ? { authorization: `Bearer ${token}` } : {}, body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body) });
-  return { status: r.status, body: (await r.json()) as any };
-};
+/** One HTTP call to the Worker under test. */
+export const call = (method: string, path: string, body?: unknown, token: string | null = "test-admin") =>
+  Effect.promise(async () => {
+    const r = await SELF.fetch(`http://slate${path}`, { method, headers: token ? { authorization: `Bearer ${token}` } : {}, body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body) });
+    return { status: r.status, body: (await r.json()) as any };
+  });
 
 let nextShard = 1000;
 /** Fresh shard number per scenario so engine-level tests never share R2 prefixes. */
@@ -49,15 +51,17 @@ export async function listKeys(prefix: string) {
 }
 export const commitKeys = (shard: number) => listKeys(keys.commitPrefix(shard));
 
-export async function until<T>(f: () => Promise<T>, ok: (t: T) => boolean, ms = 15_000): Promise<T> {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const v = await f();
-    if (ok(v)) return v;
-    if (Date.now() > deadline) throw new Error(`condition not reached: ${JSON.stringify(v).slice(0, 500)}`);
-    await new Promise((r) => setTimeout(r, 50));
-  }
-}
+/** Repeat `f` every 50 ms until `ok` holds; dies with the last value after `ms`. */
+export const until = <T, Er>(f: Effect.Effect<T, Er>, ok: (t: T) => boolean, ms = 15_000): Effect.Effect<T, Er> =>
+  Effect.gen(function* () {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      const v = yield* f;
+      if (ok(v)) return v;
+      if (Date.now() > deadline) return yield* Effect.die(new Error(`condition not reached: ${JSON.stringify(v).slice(0, 500)}`));
+      yield* Effect.sleep(50);
+    }
+  });
 
 /** Effect versions for engine-level tests. */
 export const listKeysE = (prefix: string) => Effect.promise(() => listKeys(prefix));

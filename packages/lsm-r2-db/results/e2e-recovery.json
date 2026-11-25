@@ -1,6 +1,6 @@
 {
-  "instance": "e2e-mwwg0tg7",
-  "startedAt": "2026-11-25T18:14:34.522Z",
+  "instance": "e2e-mwwhaqt1",
+  "startedAt": "2026-11-25T18:50:17.272Z",
   "config": {
     "flushBytes": 65536,
     "blockBytes": 1024,
@@ -13,38 +13,38 @@
     "inflight": 40,
     "ackedBeforeKill": 0,
     "lostAcks": 40,
-    "lostButCommitted": 26
+    "lostButCommitted": 24
   },
   "erased": {
-    "doId": "55bb3b6ef1101bc546294133d01bc2e21942e3d483038bf608c17ae586d85f2d",
+    "doId": "b85ef911e589d1c3177fa0dfa8cd5ebd7f53807798c5a4b0918f0c867ac9b85a",
     "removed": [
-      "55bb3b6ef1101bc546294133d01bc2e21942e3d483038bf608c17ae586d85f2d.sqlite",
-      "55bb3b6ef1101bc546294133d01bc2e21942e3d483038bf608c17ae586d85f2d.sqlite-shm",
-      "55bb3b6ef1101bc546294133d01bc2e21942e3d483038bf608c17ae586d85f2d.sqlite-wal"
+      "b85ef911e589d1c3177fa0dfa8cd5ebd7f53807798c5a4b0918f0c867ac9b85a.sqlite",
+      "b85ef911e589d1c3177fa0dfa8cd5ebd7f53807798c5a4b0918f0c867ac9b85a.sqlite-shm",
+      "b85ef911e589d1c3177fa0dfa8cd5ebd7f53807798c5a4b0918f0c867ac9b85a.sqlite-wal"
     ],
     "otherDoFilesKept": [
-      "7be1dadf49de9fc57d35ffd19cd2ca950a055e81c2ed0506632b429bb30a6af2.sqlite",
-      "7be1dadf49de9fc57d35ffd19cd2ca950a055e81c2ed0506632b429bb30a6af2.sqlite-shm",
-      "7be1dadf49de9fc57d35ffd19cd2ca950a055e81c2ed0506632b429bb30a6af2.sqlite-wal",
+      "e0c2f46cd078b91729cb659958241a2651fd4007bfa635f40fe08824d518608d.sqlite",
+      "e0c2f46cd078b91729cb659958241a2651fd4007bfa635f40fe08824d518608d.sqlite-shm",
+      "e0c2f46cd078b91729cb659958241a2651fd4007bfa635f40fe08824d518608d.sqlite-wal",
       "metadata.sqlite",
       "metadata.sqlite-shm",
       "metadata.sqlite-wal"
     ],
     "doFilesBefore": 9,
-    "r2FilesPreserved": 436
+    "r2FilesPreserved": 530
   },
   "shard": 1,
   "segment": "acc1",
   "ackedBatches": 190,
-  "keysVerified": 551,
+  "keysVerified": 550,
   "snapshot": {
-    "id": "d17e064a11c4a298",
+    "id": "70d4c09fcfe89673",
     "seq": 120,
-    "keys": 344
+    "keys": 343
   },
   "receiptsVerified": 190,
   "before": {
-    "gen": 17,
+    "gen": 15,
     "epoch": 1,
     "lastSeq": 150,
     "wals": 2,
@@ -52,29 +52,29 @@
     "l1": 2
   },
   "after": {
-    "gen": 19,
+    "gen": 17,
     "epoch": 2,
-    "lastSeq": 176,
+    "lastSeq": 174,
     "recovery": {
-      "replayedRecords": 2,
+      "replayedRecords": 0,
       "walsReplayed": 3,
       "checkpointGen": 16,
-      "ms": 28
+      "ms": 27
     },
     "recoveryR2": {
-      "get": 12,
+      "get": 10,
       "rangeGet": 0,
       "head": 0,
       "put": 0,
       "putIfAbsent": 1,
       "putIfAbsentConflict": 0,
-      "list": 2,
+      "list": 3,
       "delete": 0,
       "deletedKeys": 0,
-      "bytesRead": 52653,
+      "bytesRead": 50664,
       "bytesWritten": 194,
-      "classA": 3,
-      "classB": 12
+      "classA": 4,
+      "classB": 10
     }
   },
   "result": "PASS"

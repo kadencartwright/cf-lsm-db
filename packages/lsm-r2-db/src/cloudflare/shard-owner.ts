@@ -133,18 +133,22 @@ export class ShardOwner extends DurableObject<Env> {
     return runWire(this.eng(shard).pipe(Effect.flatMap(f)));
   }
 
-  override async alarm() {
-    this.counters.alarmsRun++;
-    this.armedAt = null;
-    if (this.shard === null) {
-      const bound = this.meta("shard");
-      if (bound === undefined) return;
-      this.shard = Number(bound);
-    }
-    const shard = this.shard;
-    const r = await Effect.runPromise(this.eng(shard).pipe(Effect.flatMap((e) => e.maintain())));
-    // Sparse alarms: wake only when something is due (each setAlarm is a storage write).
-    this.scheduleAt(r.nextAt);
+  /** Maintenance when due; a failure rejects, so the platform retries the alarm. */
+  override alarm() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        this.counters.alarmsRun++;
+        this.armedAt = null;
+        if (this.shard === null) {
+          const bound = this.meta("shard");
+          if (bound === undefined) return;
+          this.shard = Number(bound);
+        }
+        const r = yield* this.eng(this.shard).pipe(Effect.flatMap((e) => e.maintain()));
+        // Sparse alarms: wake only when something is due (each setAlarm is a storage write).
+        this.scheduleAt(r.nextAt);
+      }),
+    );
   }
 
   private scheduleAt(at: number | null) {
@@ -309,14 +313,18 @@ export class ShardOwner extends DurableObject<Env> {
     );
   }
   /** Erase ALL local DO state (SQLite + alarm) and abort the object. R2 is untouched. */
-  async testEraseLocal() {
-    if (this.env.TEST_HOOKS !== "1") throw new Error("test hooks disabled");
-    await this.ctx.storage.deleteAlarm();
-    await this.ctx.storage.deleteAll();
-    await Effect.runPromise(this.retire());
-    this.shard = null;
-    // Throwing from abort() is expected; the next request gets a fresh instance.
-    this.ctx.abort("test: local state erased");
+  testEraseLocal() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        if (this.env.TEST_HOOKS !== "1") return yield* Effect.die(new Error("test hooks disabled"));
+        yield* Effect.promise(() => this.ctx.storage.deleteAlarm());
+        yield* Effect.promise(() => this.ctx.storage.deleteAll());
+        yield* this.retire();
+        this.shard = null;
+        // abort() throws by design (the caller sees a broken object); the next request gets a fresh instance.
+        yield* Effect.sync(() => this.ctx.abort("test: local state erased"));
+      }),
+    );
   }
   /** Local SQLite contents (to prove what is, and is not, kept locally). */
   testLocalState() {

@@ -18,9 +18,8 @@ import { WasmParquet, wasmWriter } from "@slate/lake-iceberg/parquet-wasm";
 // Workers cannot compile wasm from bytes at runtime: the bundler imports it as a compiled module.
 import parquetWasm from "@slate/lake-iceberg/parquet.wasm";
 import { utf8 } from "@slate/lsm-r2-db";
-import { shardClient } from "@slate/lsm-r2-db/cloudflare";
+import { backoffMs, describeCause, doStorage, shardClient, singleFlight } from "@slate/lsm-r2-db/cloudflare";
 import { Effect, Schema } from "effect";
-import { backoffMs, describeCause, doStorage, singleFlight } from "./durable.ts";
 import { defaultTuning, ensureEventsTable, exportEvents, type ExportTuning } from "./exporter.ts";
 import { lakeHandles } from "./lake-env.ts";
 import { EVENT_PREFIX, EXPORT_CURSOR } from "./schema.ts";

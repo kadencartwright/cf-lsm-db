@@ -10,8 +10,9 @@
  *  3. The app and hosts import the DB / lake only through public entry points.
  *  4. Package manifests agree (the DB declares no dependency on the lake/app/DuckDB).
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { NodeServices } from "@effect/platform-node";
+import { Console, Effect, FileSystem } from "effect";
 
 export interface Violation {
   file: string;
@@ -32,32 +33,36 @@ const publicEntries: Record<string, string[]> = {
   "@slate/lake-iceberg": ["", "/catalog", "/catalog/worker", "/catalog/server", "/parquet-wasm", "/parquet.wasm", "/export", "/compute", "/compute/container"],
 };
 
-function* walk(dir: string): Generator<string> {
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return;
-  }
-  for (const n of names) {
-    if (n === "node_modules" || n.startsWith(".") || n === "target") continue;
-    const p = join(dir, n);
-    if (statSync(p).isDirectory()) yield* walk(p);
-    else if (/\.(ts|mts|mjs|js)$/.test(n) && !n.endsWith(".d.ts")) yield p;
-  }
-}
+/** Source files under `dir` (skipping node_modules, dot-dirs and Rust targets). */
+const walk = (dir: string): Effect.Effect<string[], never, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const names = yield* fs.readDirectory(dir).pipe(Effect.orElseSucceed(() => [] as string[]));
+    const out: string[] = [];
+    for (const n of names) {
+      if (n === "node_modules" || n.startsWith(".") || n === "target") continue;
+      const p = join(dir, n);
+      const st = yield* fs.stat(p).pipe(Effect.orElseSucceed(() => null));
+      if (st?.type === "Directory") out.push(...(yield* walk(p)));
+      else if (/\.(ts|mts|mjs|js)$/.test(n) && !n.endsWith(".d.ts")) out.push(p);
+    }
+    return out;
+  });
 
 const importRe = /(?:import|export)\s+(?:type\s+)?(?:[^'"]*?\sfrom\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g;
 const stripComments = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
 
-export function checkBoundaries(root: string): Violation[] {
+export const checkBoundaries = (root: string): Effect.Effect<Violation[], never, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const read = (f: string) => fs.readFileString(f).pipe(Effect.orElseSucceed(() => ""));
   const out: Violation[] = [];
   const abs = (p: string) => resolve(root, p);
   const owner = (file: string) => (Object.entries(pkgs).find(([, d]) => file.startsWith(abs(d) + "/")) ?? [null])[0];
   for (const [name, dir] of Object.entries(pkgs)) {
-    for (const file of walk(abs(dir))) {
+    for (const file of yield* walk(abs(dir))) {
       const rel = relative(root, file);
-      const text = readFileSync(file, "utf8");
+      const text = yield* read(file);
       const code = stripComments(text);
       for (const m of code.matchAll(importRe)) {
         const spec = (m[1] ?? m[2])!;
@@ -83,17 +88,20 @@ export function checkBoundaries(root: string): Violation[] {
       }
     }
   }
-  const dbPkg = JSON.parse(readFileSync(abs(`${pkgs.db}/package.json`), "utf8")) as Record<string, Record<string, string> | undefined>;
+  const dbPkg = JSON.parse((yield* read(abs(`${pkgs.db}/package.json`))) || "{}") as Record<string, Record<string, string> | undefined>;
   for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"])
     for (const dep of Object.keys(dbPkg[field] ?? {}))
       if (/^@slate\/|duckdb|parquet|iceberg|apache-arrow/.test(dep)) out.push({ file: `${pkgs.db}/package.json`, rule: "db-depends-on-upper-layer", detail: dep });
   return out;
-}
+  });
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const root = resolve(import.meta.dirname, "..");
-  const v = checkBoundaries(root);
-  for (const x of v) console.error(`✗ ${x.rule}: ${x.file} (${x.detail})`);
-  if (v.length) process.exit(1);
-  console.log(`module boundaries OK (${Object.values(pkgs).join(", ")})`);
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const v = yield* checkBoundaries(resolve(import.meta.dirname, ".."));
+      for (const x of v) yield* Console.error(`✗ ${x.rule}: ${x.file} (${x.detail})`);
+      if (v.length) process.exitCode = 1;
+      else yield* Console.log(`module boundaries OK (${Object.values(pkgs).join(", ")})`);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 }

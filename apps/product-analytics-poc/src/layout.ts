@@ -12,8 +12,8 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { compactTable, type CompactionRun } from "@slate/lake-iceberg";
+import { describeCause, doStorage, singleFlight } from "@slate/lsm-r2-db/cloudflare";
 import { Effect } from "effect";
-import { describeCause, doStorage, singleFlight } from "./durable.ts";
 import { computeConfigured, computeFor, lakeHandles } from "./lake-env.ts";
 import { EVENTS_SORT, NAMESPACE, TABLE } from "./schema.ts";
 import type { AnalyticsEnv } from "./worker.ts";

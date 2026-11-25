@@ -20,9 +20,8 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { fromUtf8, utf8 } from "@slate/lsm-r2-db";
-import { shardClient } from "@slate/lsm-r2-db/cloudflare";
+import { backoffMs, describeCause, doStorage, shardClient, singleFlight } from "@slate/lsm-r2-db/cloudflare";
 import { Effect } from "effect";
-import { backoffMs, describeCause, doStorage, singleFlight } from "./durable.ts";
 import { applyFacts, type FactVersion, IDENTITY_CURSOR, IdentityError, type IdentityStore, parseFact } from "./identity.ts";
 import type { AnalyticsEnv } from "./worker.ts";
 

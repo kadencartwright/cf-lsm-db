@@ -9,3 +9,4 @@ export { authenticate, tokenEntry, type Role, type TokenEntry } from "./auth.ts"
 export { compactionCounters, configFromEnv, consumeCompactions, type Env, type ShardClient, shardClient, ShardOwner, shardStub, unwrapRpc, type WireFaultRule } from "./shard-owner.ts";
 export { fromWire, runWire, type Wire, wireFor } from "./wire.ts";
 export { ViewRunner, viewInstanceName, viewMarkerKey, type ViewDefinition, type ViewReader, type ViewStatus } from "./view-runner.ts";
+export { backoffMs, describeCause, doStorage, singleFlight } from "./durable.ts";

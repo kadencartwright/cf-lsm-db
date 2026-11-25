@@ -72,33 +72,73 @@ because nothing outside the repo depends on these packages.
 
 ## Status
 
-| Phase | State |
+Done: every phase. All TypeScript in the repo is Effect 4, except the deliberate
+exceptions below. Gates (all green, `pnpm test` at the root):
+
+| Gate | Result |
 |---|---|
-| 0 | done |
-| 1–4 (`lsm-r2-db`) | done: engine, readers, compactor, `Database`, adapters, Cloudflare host, `ViewRunner`, HTTP API, client, scripts, unit + workerd tests. Gates: 45 unit, 26 workerd, 2 view-runner tests; e2e crash recovery PASS (40 in-flight batches killed, 26 committed without an ack, all atomic and deduplicated on retry); core bench at or above baseline except memtable point gets (−24%) and batched writes (−11%) |
-| 5–7 | next |
+| `pnpm typecheck` (TypeScript 7) | clean |
+| `pnpm check:effects` (no un-run Effect statements) | clean |
+| `pnpm check:boundaries` | clean |
+| lsm-r2-db | 45 unit, 26 workerd, 2 view-runner tests; e2e crash recovery PASS (40 in-flight batches killed, 24 committed without an ack, all atomic and deduplicated on retry) |
+| lake-iceberg | 33 unit, 2 workerd tests |
+| product-analytics-poc | 14 unit, 6 workerd tests; `pnpm demo` PASS end to end (automatic exactly-once export, tail eviction, fresh queries through the Rust container, LayoutCompactor compaction, read-your-writes, identity merges) |
+| hosts/rivet | local swarm smoke test (write, deduplicated retry, read) |
+| core bench (`results/effect-baseline.json`, effect-v3 vs pre-migration) | SST point gets +26%, scans ×2.2, overwrite+flush+compaction +20%, recovery equal; memtable point gets −24%, batched writes −11% (open follow-up) |
 
 ## Deviations from the plan (and why)
 
 - **DO ⇄ Worker calls use `wire.ts`, not `effect/rpc`.** A DO method runs its
   Effect and returns the `Exit` encoded for the wire (success value by
-  structured clone, failure as the `SlateError` schema encoding). The caller's
-  `shardClient(env, shard)` decodes it back into the same tagged error classes,
-  so both sides are typed Effects and nothing crosses as an untyped throw.
-  `effect/rpc` would add a protocol layer (framing, serialization, its own
-  client) on top of DO RPC, which already provides typed method calls and
-  structured clone; it bought nothing here and cost a second serialization.
+  structured clone, failure as the error schema's encoding). The caller decodes
+  it back into the same tagged error classes (`shardClient(env, shard)` for the
+  engine; `wireFor(schema, …)` builds the codec for other errors, e.g. lake-compute's
+  `ComputeError`), so both sides are typed Effects and nothing crosses as an
+  untyped throw. `effect/rpc` would add a protocol layer on top of DO RPC, which
+  already provides typed method calls and structured clone.
+- **App Durable Objects with background steps** (ViewRunner, export coordinator,
+  identity materializer, layout compactor) record step failures in their
+  bookkeeping and return plain values over RPC (`doStorage`, `singleFlight`,
+  `backoffMs` in `@slate/lsm-r2-db/cloudflare`).
 - **HTTP routes use `HttpRouter` from `effect/http`, not `effect/http-api`.**
-  The engine API is small and its bodies are already validated by hand-written
-  parsers tied to the binary key encoding. Schema-typed endpoints remain an
-  option for the app APIs (phase 6).
+  Bodies are validated by hand-written parsers tied to the key encoding.
+  Proxies whose web responses must survive byte-for-byte (the Iceberg catalog
+  route, the dev S3 gateway: `Content-Length` on HEAD) use
+  `createSlateHandler({ passthrough })`, which runs before routing.
 - **Errors that cross boundaries are `Schema.TaggedError` classes** (Effect 4's
   name for the schema-backed tagged error).
 - **Durable Object classes run Effects with `Effect.runPromise` per call**
-  rather than a `ManagedRuntime`; they need no services beyond what the engine
-  instance already holds. The engine's lifetime is a `Scope` owned by the DO.
-- **Fixture process control** (`scripts/local.ts`) uses `effect/process`
-  for spawning and output, plus a synchronous `/proc` walk for the hard-kill
-  path: Alchemy's sidecar puts workerd in its own process group, which the
-  spawner's group kill does not reach, and a crash test must signal the whole
-  tree immediately.
+  rather than a `ManagedRuntime`; they need no services beyond what the object
+  already holds. Engine lifetimes are `Scope`s owned by the object.
+- **Fixture process control** (`scripts/local.ts`) uses `effect/process` for
+  spawning and output, plus a synchronous `/proc` walk for the hard-kill path:
+  Alchemy's sidecar puts workerd in its own process group, which the spawner's
+  group kill does not reach, and a crash test must signal the whole tree at once.
+- **`scripts/check-floating-effects.ts`** uses the TypeScript 5.9 compiler API
+  (aliased `typescript-api`): TypeScript 7 has no JS API. It found two classes of
+  conversion bugs immediately (sleeps and `docker` calls that were built but
+  never run), which is why it runs in `pnpm test`.
+
+## Deliberate exceptions (not Effect)
+
+- Promise/callback APIs at the edges are wrapped once (`Effect.promise`,
+  `Effect.tryPromise`, `Effect.callback`): R2/DO storage bindings, `crypto.subtle`,
+  `CompressionStream`, WebAssembly instantiation, DuckDB's Node bindings (tests
+  and the benchmark harness), Node's `http` proxy used to count S3 bytes.
+- `hosts/rivet/loadgen.mjs` and `s3raw.mjs` are dependency-free JS: they run
+  inside a bare `node` container on the swarm network with no `node_modules`.
+- `apps/product-analytics-poc/scripts/bench/parquet-v0.ts` is the frozen
+  original TypeScript Parquet writer (variant A of the Parquet benchmark), kept
+  byte-for-byte as the measurement baseline.
+- Hot loops (codecs, merges, block encode/decode) stay plain inside Effect
+  boundaries, as planned.
+
+## Lessons from the mechanical conversion
+
+- An `Effect` that is built but not yielded silently does nothing. Converting
+  `await x` → `yield* x` is safe; converting `await new Promise(setTimeout)` or a
+  call whose result was ignored is not. `pnpm check:effects` catches these.
+- Store adapters must do their work when the effect *runs*, not when it is
+  built: the first `memStore.putIfAbsent` checked for the key at construction
+  time, so a paused conditional create could overwrite a decision written
+  meanwhile (found by the catalog's transaction-timeout test).
