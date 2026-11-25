@@ -4,10 +4,20 @@
  * If-None-Match:* (create-if-absent). A record names its parent's hash, so the
  * chain is self-validating. `ShardState` (the "manifest") is a pure fold of
  * the chain; checkpoints are cached folds validated against the chain.
+ *
+ * Formats. `ShardState.v` is the layout format. Format 1: L0 plus one sorted run
+ * "L1"; records and checkpoints are v1, byte-compatible with v1 binaries.
+ * Format 2: L0 plus sorted runs (runs.ts); it begins with an explicit `activate`
+ * record (v2), and every later record and checkpoint is v2. v1 code cannot
+ * load past it: its decoder rejects v2 records, skips v2 checkpoints, and
+ * fails when no v1 checkpoint is left above the history floor. The transition
+ * is a normal fenced commit (create-if-absent slot, owner epoch), so it is
+ * atomic and monotonic; there is no way back to format 1.
  */
 import { Effect } from "effect";
 import { CorruptionError, fromUtf8, sha256Hex, utf8 } from "./bytes.ts";
 import type { Corruption, StorageError } from "./errors.ts";
+import { applyRunChange, checkRuns, type RunChange, RunChangeError, type SortedRun, V1_RUN_ID, v1Runs } from "./runs.ts";
 import type { SstRef } from "./sst.ts";
 import type { ObjectStoreShape } from "./store.ts";
 import { decode } from "./tables.ts";
@@ -76,7 +86,8 @@ export interface RetentionPolicyRec {
 }
 
 export interface ShardState {
-  v: 1;
+  /** Layout format: 1 (L0 + run "L1", v1 records) or 2 (L0 + sorted runs, v2 records). */
+  v: 1 | 2;
   shard: number;
   gen: number;
   hash: string;
@@ -89,8 +100,8 @@ export interface ShardState {
   wals: WalRef[];
   /** Overlapping flush outputs, newest first. */
   l0: SstRef[];
-  /** Non-overlapping sorted run, ordered by minKey. */
-  l1: SstRef[];
+  /** Sorted runs by level (format 1: exactly run "L1" at level 1). */
+  runs: SortedRun[];
   /** Idempotency receipts of flushed WALs, retained for the dedupe window. */
   receipts: RcptRef[];
   snapshots: SnapshotRec[];
@@ -103,7 +114,8 @@ export interface ShardState {
 }
 
 export interface CommitRecord {
-  v: 1;
+  /** 1 while the state is format 1; 2 for the activation record and everything after it. */
+  v: 1 | 2;
   shard: number;
   gen: number;
   parent: string;
@@ -113,7 +125,12 @@ export interface CommitRecord {
   claim?: { previousEpoch: number };
   wal?: WalRef;
   flush?: { upTo: number; sst: SstRef | null; walKeys: string[]; receipts: RcptRef | null };
+  /** v1 only: L0 inputs and run "L1" inputs replaced by outputs in "L1". */
   compact?: { jobId: string; removeL0: string[]; removeL1: string[]; add: SstRef[] };
+  /** v2 only: switch the layout to format 2 (runs unchanged). Must be the first v2 record. */
+  activate?: 2;
+  /** v2 only: run membership change (compaction outputs, trivial moves). */
+  runChange?: RunChange;
   receiptExpire?: string[];
   gc?: { deleted: string[] };
   /** Register (or re-register) a consumer cursor starting after `seq`. */
@@ -145,7 +162,7 @@ export const emptyState = (shard: number): ShardState => ({
   flushedSeq: 0,
   wals: [],
   l0: [],
-  l1: [],
+  runs: v1Runs([]),
   receipts: [],
   snapshots: [],
   readers: [],
@@ -153,6 +170,31 @@ export const emptyState = (shard: number): ShardState => ({
   policies: [],
   retired: [],
 });
+
+/** A state as persisted in a checkpoint: format 1 keeps the exact v1 shape (`l1`, no `runs`). */
+export type PersistedState = Omit<ShardState, "runs"> & { l1?: SstRef[]; runs?: SortedRun[] };
+
+export function toPersisted(s: ShardState): PersistedState {
+  if (s.v === 2) return s;
+  if (s.runs.length !== 1 || s.runs[0]!.id !== V1_RUN_ID || s.runs[0]!.level !== 1) throw new CorruptionError("format-1 state must have exactly run L1");
+  const { runs, ...rest } = s;
+  return { ...rest, l1: runs[0]!.tables };
+}
+
+export function fromPersisted(p: PersistedState): ShardState {
+  const { l1, runs, ...rest } = p;
+  if (p.v === 2) {
+    if (!runs || l1 !== undefined) throw new CorruptionError("format-2 state must list runs (and no l1)");
+    try {
+      checkRuns(runs);
+    } catch (e) {
+      throw new CorruptionError(`format-2 state: ${(e as Error).message}`);
+    }
+    return { ...rest, runs } as ShardState;
+  }
+  if (p.v !== 1 || runs !== undefined) throw new CorruptionError(`unknown state format ${String(p.v)}`);
+  return { ...rest, runs: v1Runs(l1 ?? []) } as ShardState;
+}
 
 /** Older checkpoints lack the lifecycle fields; fill defaults. */
 export function normalizeState(s: ShardState): ShardState {
@@ -190,7 +232,9 @@ export const encodeRecord = (r: CommitRecord) => utf8(JSON.stringify(r));
 
 export function decodeRecord(b: Uint8Array): CommitRecord {
   const r = JSON.parse(fromUtf8(b)) as CommitRecord;
-  if (r.v !== 1) throw new CorruptionError("unknown commit record version");
+  if (r.v !== 1 && r.v !== 2) throw new CorruptionError("unknown commit record version");
+  if (r.v === 1 && (r.activate !== undefined || r.runChange !== undefined)) throw new CorruptionError("v1 record with v2 fields");
+  if (r.v === 2 && r.compact !== undefined) throw new CorruptionError("v2 record with a v1 compact");
   return r;
 }
 
@@ -203,6 +247,10 @@ export function applyRecord(prev: ShardState, r: CommitRecord, hash: string): Sh
   if (r.shard !== prev.shard) fail("shard mismatch");
   if (r.gen !== prev.gen + 1) fail(`gen ${r.gen} does not follow ${prev.gen}`);
   if (r.parent !== prev.hash) fail(`gen ${r.gen} parent hash mismatch`);
+  // Format boundary: v1 records only before activation, v2 records only from it on.
+  if (r.v === 1 && prev.v !== 1) fail(`gen ${r.gen}: v1 record after format activation`);
+  if (r.v === 2 && prev.v === 1 && r.activate !== 2) fail(`gen ${r.gen}: v2 record before format activation`);
+  if (r.activate !== undefined && prev.v !== 1) fail(`gen ${r.gen}: format already activated`);
   const s: ShardState = normalizeState(structuredClone(prev));
   s.gen = r.gen;
   s.hash = hash;
@@ -218,6 +266,7 @@ export function applyRecord(prev: ShardState, r: CommitRecord, hash: string): Sh
   s.snapshots = s.snapshots.filter((x) => x.expiresAt > r.ts);
   s.readers = s.readers.filter((x) => x.expiresAt > r.ts);
   const retire = (key: string) => s.retired.push({ key, at: r.ts, gen: r.gen });
+  if (r.activate === 2) s.v = 2;
 
   if (r.wal) {
     if (r.wal.first !== s.lastSeq + 1 || r.wal.last < r.wal.first) fail("WAL sequence gap");
@@ -238,6 +287,7 @@ export function applyRecord(prev: ShardState, r: CommitRecord, hash: string): Sh
   }
   if (r.compact) {
     const c = r.compact;
+    const l1 = s.runs[0]!.tables;
     for (const id of c.removeL0) {
       const i = s.l0.findIndex((t) => t.id === id);
       if (i < 0) fail(`compaction input ${id} not live in L0`);
@@ -245,14 +295,25 @@ export function applyRecord(prev: ShardState, r: CommitRecord, hash: string): Sh
       s.l0.splice(i, 1);
     }
     for (const id of c.removeL1) {
-      const i = s.l1.findIndex((t) => t.id === id);
+      const i = l1.findIndex((t) => t.id === id);
       if (i < 0) fail(`compaction input ${id} not live in L1`);
-      retire(s.l1[i]!.key);
-      s.l1.splice(i, 1);
+      retire(l1[i]!.key);
+      l1.splice(i, 1);
     }
-    s.l1.push(...c.add);
-    s.l1.sort((a, b) => (a.minKey < b.minKey ? -1 : a.minKey > b.minKey ? 1 : 0));
-    for (let i = 1; i < s.l1.length; i++) if (s.l1[i - 1]!.maxKey >= s.l1[i]!.minKey) fail("L1 overlap");
+    l1.push(...c.add);
+    l1.sort((a, b) => (a.minKey < b.minKey ? -1 : a.minKey > b.minKey ? 1 : 0));
+    for (let i = 1; i < l1.length; i++) if (l1[i - 1]!.maxKey >= l1[i]!.minKey) fail("L1 overlap");
+  }
+  if (r.runChange) {
+    try {
+      const out = applyRunChange(s.l0, s.runs, r.runChange);
+      s.l0 = out.l0;
+      s.runs = out.runs;
+      out.retired.forEach(retire);
+    } catch (e) {
+      if (e instanceof RunChangeError) fail(`gen ${r.gen}: ${e.message}`);
+      throw e;
+    }
   }
   for (const key of r.receiptExpire ?? []) {
     const i = s.receipts.findIndex((x) => x.key === key);
@@ -308,16 +369,17 @@ export function applyRecord(prev: ShardState, r: CommitRecord, hash: string): Sh
 }
 
 // ---------------- checkpoints ----------------
+/** A checkpoint's `v` is its state's format: v1 checkpoints are exactly what v1 binaries wrote. */
 export interface Checkpoint {
-  v: 1;
+  v: 1 | 2;
   shard: number;
   gen: number;
   commitHash: string;
-  state: ShardState;
+  state: PersistedState;
 }
 
 export const encodeCheckpoint = (s: ShardState): Uint8Array =>
-  utf8(JSON.stringify({ v: 1, shard: s.shard, gen: s.gen, commitHash: s.hash, state: s } satisfies Checkpoint));
+  utf8(JSON.stringify({ v: s.v, shard: s.shard, gen: s.gen, commitHash: s.hash, state: toPersisted(s) } satisfies Checkpoint));
 
 // ---------------- chain reading / discovery ----------------
 export interface ChainLoad {
@@ -352,10 +414,10 @@ const loadCheckpoint = (store: ObjectStoreShape, shard: number, gen: number): Ef
     } catch {
       return null;
     }
-    if (c.v !== 1 || c.shard !== shard || c.gen !== gen || c.state.gen !== gen || c.state.hash !== c.commitHash) return null;
+    if ((c.v !== 1 && c.v !== 2) || c.state?.v !== c.v || c.shard !== shard || c.gen !== gen || c.state.gen !== gen || c.state.hash !== c.commitHash) return null;
     const commit = yield* readCommit(store, shard, gen);
     if (!commit || commit.hash !== c.commitHash) return null;
-    return normalizeState(c.state);
+    return normalizeState(yield* decode(() => fromPersisted(c.state)));
   });
 
 /** Current history floor: the largest create-if-absent floor marker (0 = none). */
@@ -461,7 +523,7 @@ export function liveKeys(s: ShardState): Set<string> {
   const k = new Set<string>();
   for (const w of s.wals) k.add(w.key);
   for (const t of s.l0) k.add(t.key);
-  for (const t of s.l1) k.add(t.key);
+  for (const r of s.runs) for (const t of r.tables) k.add(t.key);
   for (const r of s.receipts) k.add(r.key);
   return k;
 }

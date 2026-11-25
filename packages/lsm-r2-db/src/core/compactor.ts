@@ -6,7 +6,7 @@
  */
 import { Effect } from "effect";
 import { compareBytes, fromHex, newId } from "./bytes.ts";
-import type { CompactionMessage, InstallResult } from "./engine.ts";
+import type { CompactionMessage, InstallResult, WorkerCaps } from "./engine.ts";
 import { keys } from "./manifest.ts";
 import { hasPrefix, mergeSources, retain } from "./merge.ts";
 import { SstBuilder, type SstRef } from "./sst.ts";
@@ -15,7 +15,8 @@ import { RangeCache, type ReadError, TableReader, iterateRun } from "./tables.ts
 
 /** How a compaction worker talks to the shard owner (in-process engine, or DO RPC). */
 export interface OwnerPort<E = never> {
-  register(jobId: string, token: string, attempt: string): Effect.Effect<{ ok: true } | { ok: false; reason: string }, E>;
+  /** `caps` declares what this worker supports (this worker: sorted runs). */
+  register(jobId: string, token: string, attempt: string, caps?: WorkerCaps): Effect.Effect<{ ok: true } | { ok: false; reason: string }, E>;
   install(jobId: string, token: string, attempt: string, outputs: SstRef[]): Effect.Effect<InstallResult, E>;
 }
 
@@ -31,7 +32,7 @@ export interface CompactionOutcome {
 export const runCompaction = <E>(store: ObjectStoreShape, msg: CompactionMessage, owner: OwnerPort<E>, attemptId?: string): Effect.Effect<CompactionOutcome, E | ReadError> =>
   Effect.gen(function* () {
     const attempt = attemptId ?? (yield* newId(4));
-    const reg = yield* owner.register(msg.jobId, msg.token, attempt);
+    const reg = yield* owner.register(msg.jobId, msg.token, attempt, { runs: 2 });
     if (!reg.ok) return { attempt, result: { status: "rejected-before-start", reason: reg.reason }, outputs: [], inputRecords: 0, outputRecords: 0, bytesWritten: 0 } as CompactionOutcome;
     // Streaming merge: no shared cache (each byte is read once), 1 MiB read-ahead per source.
     const reader = new TableReader(store, new RangeCache(0));
@@ -72,8 +73,9 @@ export const runCompaction = <E>(store: ObjectStoreShape, msg: CompactionMessage
           return m;
         }
       : undefined;
-    // L1 is the bottom level, so trailing tombstones with nothing older retained are dropped.
-    const kept = retain(counted, msg.retention, true, { keepAbove: msg.keepAbove, keepAboveFor, maxSnapshotSeq: msg.maxSnapshotSeq, evictFor });
+    // Trailing tombstones with nothing older retained are dropped only when the output is
+    // bottommost (no deeper run holds these keys); v1 messages are always bottommost.
+    const kept = retain(counted, msg.retention, msg.bottommost ?? true, { keepAbove: msg.keepAbove, keepAboveFor, maxSnapshotSeq: msg.maxSnapshotSeq, evictFor });
     for (;;) {
       const c = yield* kept;
       if (c === undefined) break;

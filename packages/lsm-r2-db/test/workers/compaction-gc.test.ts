@@ -42,7 +42,7 @@ describe("compaction", () => {
       const out = yield* runCompaction(h.r2, Engine.message(job), port(e));
       expect(out.result.status).toBe("installed");
       expect(e.state.l0.length).toBe(0);
-      expect(e.state.l1.length).toBeGreaterThan(1); // split by tableBytes
+      expect(e.state.runs[0]!.tables.length).toBeGreaterThan(1); // split by tableBytes
       expect((yield* e.get(utf8("k/005"))).value).toBeNull(); // deleted stays deleted
       expect(str((yield* e.get(utf8("k/010"))).value)).toBe("v2-10");
       const reader = new SnapshotReader(h.r2, { maxManifestAgeMs: 0, clock: h.clock.now }, new RangeCache(0));
@@ -53,7 +53,7 @@ describe("compaction", () => {
       yield* e.write([put("k/000", "x"), put("k/999", "y")]); // overlaps every L1 table → full merge
       yield* e.flush();
       const j2 = e.planCompaction(true)!;
-      expect(j2.l1.length).toBe(e.state.l1.length);
+      expect(j2.l1.length).toBe(e.state.runs[0]!.tables.length);
       const o2 = yield* runCompaction(h.r2, Engine.message(j2), port(e));
       expect(o2.result.status).toBe("installed");
       expect(o2.outputRecords).toBe(30 - 2 + 1); // one version per live key; both tombstones dropped
@@ -86,7 +86,7 @@ describe("compaction", () => {
       const loser = a.result.status === "installed" ? b : a;
       const remaining = yield* listKeysE(shardPrefix(h.shard) + "sst/");
       for (const o of loser.outputs) expect(remaining).not.toContain(o.key);
-      for (const t of e2.state.l1) expect(remaining).toContain(t.key);
+      for (const t of e2.state.runs[0]!.tables) expect(remaining).toContain(t.key);
       expect(str((yield* e2.get(utf8("k/010"))).value)).toBe("d2-10");
     }),
   );

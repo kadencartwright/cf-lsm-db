@@ -38,6 +38,7 @@ import {
 import { Memtable } from "./memtable.ts";
 import { hasPrefix, mergeSources } from "./merge.ts";
 import { collect, fromIterator, type Pull } from "./pull.ts";
+import { applyRunChange, type RunChange, RunChangeError, type SortedRun } from "./runs.ts";
 import type { SstRef } from "./sst.ts";
 import { SstBuilder } from "./sst.ts";
 import type { ObjectStoreShape } from "./store.ts";
@@ -92,7 +93,31 @@ export interface CompactionMessage {
   maxSnapshotSeq?: number;
   /** Opt-in retention evictions: hex key prefix and seq cutoff. */
   evict?: { prefix: string; cutoff: number }[];
+  /**
+   * False when deeper runs hold keys of the job's span: trailing tombstones must
+   * then be kept and nothing evicted. Absent (v1 messages) means true. Such jobs
+   * only register with workers that declare `runs: 2` (v1 workers ignore it).
+   */
+  bottommost?: boolean;
 }
+
+/** What a compaction worker supports (sent when it registers an attempt). */
+export interface WorkerCaps {
+  runs?: 2;
+}
+
+/** The layout a reader asks for: `view: 2` = it understands sorted runs. Absent = a v1 reader (L0 + L1 only). */
+export interface ViewCaps {
+  view?: 2;
+}
+
+/**
+ * A grant's view. v1 readers read exactly `l0` + `l1` (and are only ever given
+ * format-1 views, which are complete). Readers that asked for `view: 2` get
+ * `format` and `runs` (and no `l1`).
+ */
+export type GrantView = { l0: SstRef[]; l1: SstRef[]; wals: WalRef[] } | { format: 1 | 2; l0: SstRef[]; runs: SortedRun[]; wals: WalRef[] };
+export const grantRuns = (v: GrantView): SstRef[][] => ("runs" in v ? v.runs.map((r) => r.tables) : [v.l1]);
 
 /** A reader lease grant: the protected view at `gen` plus its lease. */
 export interface LeaseGrant {
@@ -105,7 +130,7 @@ export interface LeaseGrant {
   /** Readers must treat the lease as expired this long before `expiresAt`. */
   skewMs: number;
   shared: boolean;
-  view: { l0: SstRef[]; l1: SstRef[]; wals: WalRef[] };
+  view: GrantView;
   /** Snapshots live in this view (a snapshot reader may read at their seq). */
   snapshots: SnapshotRec[];
 }
@@ -121,6 +146,8 @@ export interface ConsumerPlan {
 }
 
 export interface CompactionJob extends CompactionMessage {
+  /** The level-1 run the job writes to (id at planning time; created if absent). */
+  runId: string;
   createdAt: number;
   leaseUntil: number;
   status: "active" | "installed" | "aborted";
@@ -227,6 +254,7 @@ export class ShardEngine {
   private lastHistoryGcGen = 0;
   /** In-memory owner reads in flight, by view generation (they pin like leases, without a commit). */
   private readonly views = new Map<number, number>();
+  /** The newest shared grant, kept in the v2 view shape and narrowed per requester. */
   private sharedLease: LeaseGrant | null = null;
   /** When the newest WAL group was committed (drives the idle flush). */
   private lastWalAt = 0;
@@ -283,7 +311,7 @@ export class ShardEngine {
       e.confirmedAt = e.now();
       for (let attempt = 0; ; attempt++) {
         const s = load.state;
-        const rec: CommitRecord = { v: 1, shard: e.shard, gen: s.gen + 1, parent: s.hash, epoch: s.epoch + 1, owner: e.owner, ts: Math.max(e.now(), s.ts), claim: { previousEpoch: s.epoch } };
+        const rec: CommitRecord = { v: s.v, shard: e.shard, gen: s.gen + 1, parent: s.hash, epoch: s.epoch + 1, owner: e.owner, ts: Math.max(e.now(), s.ts), claim: { previousEpoch: s.epoch } };
         const r = yield* Effect.exit(e.publish(rec));
         if (r._tag === "Success") {
           e.state = yield* decode(() => applyRecord(s, rec, r.value));
@@ -487,7 +515,8 @@ export class ShardEngine {
       }
       if (!fields) return null;
       const s = self.state;
-      const rec: CommitRecord = { v: 1, shard: self.shard, gen: s.gen + 1, parent: s.hash, epoch: s.epoch, owner: self.owner, ts: Math.max(self.now(), s.ts), ...fields };
+      // Records follow the state's format; the activation record is the first v2 record.
+      const rec: CommitRecord = { v: s.v === 2 || fields.activate === 2 ? 2 : 1, shard: self.shard, gen: s.gen + 1, parent: s.hash, epoch: s.epoch, owner: self.owner, ts: Math.max(self.now(), s.ts), ...fields };
       const pub = yield* Effect.exit(self.publish(rec));
       if (pub._tag === "Failure") return yield* Effect.fail(self.kill(Cause.squash(pub.cause)));
       try {
@@ -780,7 +809,7 @@ export class ShardEngine {
   }
 
   currentView(): ReadView {
-    return { mem: [this.active, ...this.frozen], l0: this.state.l0, l1: this.state.l1, atSeq: this.state.lastSeq };
+    return { mem: [this.active, ...this.frozen], l0: this.state.l0, runs: this.state.runs.map((r) => r.tables), atSeq: this.state.lastSeq };
   }
 
   /** Owner reads pin their view generation in memory, so GC never deletes under them. */
@@ -812,9 +841,22 @@ export class ShardEngine {
     const l = s.readers.find((x) => x.id === id)!;
     return {
       shard: this.shard, id, gen: l.gen, seq: l.seq, expiresAt: l.expiresAt, skewMs: this.cfg.clockSkewMs, shared,
-      view: { l0: s.l0, l1: s.l1, wals: s.wals },
+      view: { format: s.v, l0: s.l0, runs: s.runs, wals: s.wals },
       snapshots: s.snapshots.filter((x) => x.expiresAt > this.now()),
     };
+  }
+
+  /**
+   * Shape a grant for its requester. A v1 reader (no `view: 2`) reads only l0 + l1,
+   * so it may only receive a format-1 view, which is complete; anything else is
+   * refused (never a partial view).
+   */
+  private forRequester(g: LeaseGrant, caps: ViewCaps): LeaseGrant | SlateError {
+    if (caps.view === 2) return g;
+    const v = g.view;
+    if (!("runs" in v)) return g;
+    if (v.format !== 1 || v.runs.length !== 1 || v.runs[0]!.level !== 1) return legacyRefused(this.shard);
+    return { ...g, view: { l0: v.l0, l1: v.runs[0]!.tables, wals: v.wals } };
   }
 
   /**
@@ -822,27 +864,34 @@ export class ShardEngine {
    * amortized: while the newest shared lease still has >= ttl/2 left and satisfies
    * minSeq/minGen, callers receive it without any metadata write.
    */
-  acquireReadLease(o: { ttlMs?: number; minSeq?: number; minGen?: number; shared?: boolean } = {}): Effect.Effect<LeaseGrant, SlateError> {
+  acquireReadLease(o: { ttlMs?: number; minSeq?: number; minGen?: number; shared?: boolean } & ViewCaps = {}): Effect.Effect<LeaseGrant, SlateError> {
     const self = this;
     return Effect.gen(function* () {
       yield* self.alive();
       const ttl = self.leaseTtl(o.ttlMs);
       if (isSlateError(ttl)) return yield* Effect.fail(ttl);
       const shared = o.shared ?? true;
+      // A v1 reader is refused before anything else once the shard left format 1.
+      if (o.view !== 2 && self.state.v !== 1) return yield* Effect.fail(legacyRefused(self.shard));
       yield* self.waitSeq(o.minSeq);
       const sl = self.sharedLease;
       if (shared && sl && sl.expiresAt - self.now() >= ttl / 2 && sl.seq >= (o.minSeq ?? 0) && sl.gen >= (o.minGen ?? 0) && self.state.readers.some((x) => x.id === sl.id)) {
+        const g = self.forRequester(sl, o);
+        if (isSlateError(g)) return yield* Effect.fail(g);
         self.metrics.leaseShares++;
-        return sl;
+        return g;
       }
       const id = randomId(8);
+      // The format check and the view come from the same state (the one this lease commits on).
       const g = yield* self.enqueueCommit(
-        (s) => ({ leaseAdd: [{ id, expiresAt: Math.max(self.now(), s.ts) + ttl }] }),
+        (s) => (o.view !== 2 && s.v !== 1 ? legacyRefused(self.shard) : { leaseAdd: [{ id, expiresAt: Math.max(self.now(), s.ts) + ttl }] }),
         (s) => self.grantFrom(s, id, shared),
       );
       self.metrics.leaseCommits++;
       if (shared) self.sharedLease = g!;
-      return g!;
+      const out = self.forRequester(g!, o);
+      if (isSlateError(out)) return yield* Effect.fail(out);
+      return out;
     });
   }
 
@@ -1021,6 +1070,77 @@ export class ShardEngine {
     });
   }
 
+  // ======================= layout format =======================
+
+  /**
+   * Switch this shard to format 2 (sorted runs): one fenced v2 commit. Explicit
+   * and irreversible: from then on v1 binaries can neither load the chain nor
+   * obtain a lease grant. Idempotent.
+   */
+  activateRunFormat(): Effect.Effect<{ gen: number; activated: boolean }, SlateError> {
+    const self = this;
+    return Effect.gen(function* () {
+      yield* self.alive();
+      yield* self.barrier();
+      const r = yield* self.enqueueCommit((s) => (s.v === 2 ? null : { activate: 2 as const }), (s) => s.gen);
+      // New shared grants reflect the new format (a cached pre-activation grant stays valid for its holders).
+      if (r !== null) self.sharedLease = null;
+      return { gen: r ?? self.state.gen, activated: r !== null };
+    });
+  }
+
+  /**
+   * Trivial move (format 2): re-link tables, unchanged, to a deeper level. From
+   * L0 only the oldest tables may move. The run change is validated (recency,
+   * non-overlap) before it is published; object identity is preserved, so no
+   * object is retired.
+   */
+  moveTables(o: { ids: string[]; toLevel: number }): Effect.Effect<{ gen: number }, SlateError> {
+    const self = this;
+    return Effect.gen(function* () {
+      yield* self.alive();
+      if (self.activeJob()) return yield* Effect.fail(err.invalid("a compaction job is active"));
+      const r = yield* self.enqueueCommit(
+        (s) => {
+          if (s.v !== 2) return err.incompatible("trivial moves need format 2 (activate sorted runs first)");
+          const fromL0 = s.l0.filter((t) => o.ids.includes(t.id));
+          const change: RunChange = { removeL0: fromL0.map((t) => t.id), runs: [] };
+          const target = s.runs.find((x) => x.level === o.toLevel);
+          const add: SstRef[] = [...fromL0];
+          for (const run of s.runs) {
+            const ts = run.tables.filter((t) => o.ids.includes(t.id));
+            if (!ts.length) continue;
+            if (run.level >= o.toLevel) return err.invalid(`tables of level ${run.level} cannot move to level ${o.toLevel}`);
+            change.runs.push({ id: run.id, level: run.level, remove: ts.map((t) => t.id), add: [] });
+            add.push(...ts);
+          }
+          if (add.length !== o.ids.length) return err.invalid("unknown table id");
+          change.runs.push({ id: target?.id ?? `r${s.gen + 1}`, level: o.toLevel, remove: [], add });
+          try {
+            const out = applyRunChange(s.l0, s.runs, change);
+            if (out.retired.length) return err.invalid("a move must not retire objects");
+          } catch (e) {
+            if (e instanceof RunChangeError) return err.invalid(`invalid move: ${e.message}`);
+            throw e;
+          }
+          return { runChange: change };
+        },
+        (s) => s.gen,
+      );
+      return { gen: r ?? self.state.gen };
+    });
+  }
+
+  /** The level-1 run (where L0 compacts to). */
+  private level1(s = this.state): SortedRun | undefined {
+    return s.runs.find((r) => r.level === 1);
+  }
+
+  /** True when no run below level 1 holds keys in [lo, hi] (tombstones and evictions are then final). */
+  private bottommostFor(lo: string, hi: string, s = this.state) {
+    return !s.runs.some((r) => r.level > 1 && r.tables.some((t) => t.maxKey >= lo && t.minKey <= hi));
+  }
+
   // ======================= compaction (owner side) =======================
 
   activeJob(): CompactionJob | undefined {
@@ -1065,12 +1185,13 @@ export class ShardEngine {
     // Keys under the prefix sort in [prefix, prefix+ff...]; compare on the hex encoding.
     const overlaps = (t: SstRef, e: { prefix: string }) => t.maxKey >= e.prefix && t.minKey.slice(0, e.prefix.length) <= e.prefix;
     const want = (t: SstRef) => ev.some((e) => overlaps(t, e) && t.minSeq <= e.cutoff && (t.evictedThrough ?? 0) < e.cutoff);
-    const l1 = this.state.l1;
-    const first = l1.findIndex(want);
+    // Evictions are final only where nothing older lies below: L1 tables with deeper overlap are skipped.
+    const l1 = (this.level1()?.tables ?? []).map((t) => (this.bottommostFor(t.minKey, t.maxKey) ? t : null));
+    const first = l1.findIndex((t) => t !== null && want(t));
     if (first < 0) return [];
     const run: SstRef[] = [];
     let bytes = 0;
-    for (let i = first; i < l1.length && want(l1[i]!); i++) {
+    for (let i = first; i < l1.length && l1[i] && want(l1[i]!); i++) {
       if (run.length && bytes + l1[i]!.bytes > this.cfg.maxCompactionInputBytes) break;
       run.push(l1[i]!);
       bytes += l1[i]!.bytes;
@@ -1098,8 +1219,12 @@ export class ShardEngine {
       }
       const minKey = l0.reduce((m, t) => (t.minKey < m ? t.minKey : m), l0[0]!.minKey);
       const maxKey = l0.reduce((m, t) => (t.maxKey > m ? t.maxKey : m), l0[0]!.maxKey);
-      l1 = s.l1.filter((t) => t.maxKey >= minKey && t.minKey <= maxKey);
+      l1 = (this.level1(s)?.tables ?? []).filter((t) => t.maxKey >= minKey && t.minKey <= maxKey);
     }
+    const inputs = [...l0, ...l1];
+    const spanLo = inputs.reduce((m, t) => (t.minKey < m ? t.minKey : m), inputs[0]!.minKey);
+    const spanHi = inputs.reduce((m, t) => (t.maxKey > m ? t.maxKey : m), inputs[0]!.maxKey);
+    const bottommost = this.bottommostFor(spanLo, spanHi, s);
     const maxInputSeq = Math.max(...l0.map((t) => t.maxSeq), ...l1.map((t) => t.maxSeq));
     const pin = this.changePin();
     const now = this.now();
@@ -1120,7 +1245,10 @@ export class ShardEngine {
       ...(pin < Infinity ? { keepAbove: pin } : {}),
       ...(this.prefixPins().length ? { keepAboveFor: this.prefixPins() } : {}),
       maxSnapshotSeq: snaps.length ? Math.max(...snaps) : -1,
-      evict: this.evictions(),
+      // Evictions and tombstone removal are final only at the bottom.
+      evict: bottommost ? this.evictions() : [],
+      bottommost,
+      runId: this.level1(s)?.id ?? `r${s.gen + 1}`,
       createdAt: now,
       leaseUntil: now + this.cfg.jobLeaseMs,
       status: "active",
@@ -1132,15 +1260,18 @@ export class ShardEngine {
   }
 
   static message(j: CompactionJob): CompactionMessage {
-    const { shard, jobId, token, l0, l1, retention, maxInputSeq, blockBytes, tableBytes, bloomBitsPerKey, readaheadBytes, keepAbove, keepAboveFor, maxSnapshotSeq, evict } = j;
-    return { shard, jobId, token, l0, l1, retention, maxInputSeq, blockBytes, tableBytes, bloomBitsPerKey, readaheadBytes, keepAbove, keepAboveFor, maxSnapshotSeq, evict };
+    const { shard, jobId, token, l0, l1, retention, maxInputSeq, blockBytes, tableBytes, bloomBitsPerKey, readaheadBytes, keepAbove, keepAboveFor, maxSnapshotSeq, evict, bottommost } = j;
+    // v1 messages (bottommost jobs) stay byte-identical: v1 workers handle them correctly.
+    return { shard, jobId, token, l0, l1, retention, maxInputSeq, blockBytes, tableBytes, bloomBitsPerKey, readaheadBytes, keepAbove, keepAboveFor, maxSnapshotSeq, evict, ...(bottommost === false ? { bottommost } : {}) };
   }
 
   /** A worker announces an attempt before uploading; its outputs are then protected from orphan GC. */
-  registerAttempt(jobId: string, token: string, attempt: string): { ok: true } | { ok: false; reason: string } {
+  registerAttempt(jobId: string, token: string, attempt: string, caps: WorkerCaps = {}): { ok: true } | { ok: false; reason: string } {
     if (this.dead) return { ok: false, reason: `owner stopped: ${this.dead._tag}` };
     const j = this.jobs.get(jobId);
     if (!j || j.token !== token) return { ok: false, reason: "unknown job or token (owner epoch changed?)" };
+    // A v1 worker would treat the output as bottommost (dropping tombstones that hide deeper versions).
+    if (j.bottommost === false && caps.runs !== 2) return { ok: false, reason: "IncompatibleFormat: job needs a worker that supports sorted runs" };
     if (j.status !== "active") return { ok: false, reason: `job ${j.status}` };
     if (j.leaseUntil <= this.now()) return { ok: false, reason: "job lease expired" };
     j.attempts.add(attempt);
@@ -1194,13 +1325,16 @@ export class ShardEngine {
         (s) => {
           // Exact live input set, validated against the state at publication time.
           const l0Ids = new Set(s.l0.map((t) => t.id));
-          const l1Ids = new Set(s.l1.map((t) => t.id));
+          const run1 = s.runs.find((x) => x.level === 1);
+          const l1Ids = new Set((run1?.tables ?? []).map((t) => t.id));
           if (j.status !== "active") return ((reason = `job ${j.status}`), null);
           if (!j.l0.every((t) => l0Ids.has(t.id)) || !j.l1.every((t) => l1Ids.has(t.id))) return ((reason = "inputs no longer live"), null);
           const tail = s.l0.slice(s.l0.length - j.l0.length).map((t) => t.id);
           if (tail.join() !== j.l0.map((t) => t.id).join()) return ((reason = "L0 inputs are not the oldest tables"), null);
-          const overl = s.l1.filter((t) => t.maxKey >= inMin && t.minKey <= inMax && !j.l1.some((x) => x.id === t.id));
+          const overl = (run1?.tables ?? []).filter((t) => t.maxKey >= inMin && t.minKey <= inMax && !j.l1.some((x) => x.id === t.id));
           if (overl.length) return ((reason = "unexpected overlapping L1 table"), null);
+          // The job decided tombstones/evictions on its bottommost assumption: it must still hold.
+          if (j.bottommost !== false && !self.bottommostFor(inMin, inMax, s)) return ((reason = "a deeper run now overlaps a bottommost job"), null);
           const now = self.now();
           const missing = s.snapshots.filter((x) => x.expiresAt > now && x.seq < j.maxInputSeq && !j.retention.includes(x.seq));
           if (missing.length) return ((reason = `retention assumption violated for snapshots ${missing.map((x) => x.id)}`), null);
@@ -1210,7 +1344,15 @@ export class ShardEngine {
           if (self.changePin(s) < (j.keepAbove ?? Infinity)) return ((reason = "consumer cursor moved behind the job's change pin"), null);
           for (const p of self.prefixPins(s)) if (p.seq < (j.keepAboveFor?.find((x) => x.prefix === p.prefix)?.seq ?? Infinity)) return ((reason = `consumer cursor (prefix ${p.prefix}) is behind the job's change pin`), null);
           if (j.leaseUntil <= now) return ((reason = "job lease expired"), null);
-          return { compact: { jobId, removeL0: j.l0.map((t) => t.id), removeL1: j.l1.map((t) => t.id), add: outputs } };
+          if (s.v === 1) return { compact: { jobId, removeL0: j.l0.map((t) => t.id), removeL1: j.l1.map((t) => t.id), add: outputs } };
+          const change: RunChange = { jobId, removeL0: j.l0.map((t) => t.id), runs: [{ id: run1?.id ?? j.runId, level: 1, remove: j.l1.map((t) => t.id), add: outputs }] };
+          try {
+            applyRunChange(s.l0, s.runs, change);
+          } catch (e) {
+            if (e instanceof RunChangeError) return ((reason = `invalid run change: ${e.message}`), null);
+            throw e;
+          }
+          return { runChange: change };
         },
         (s) => {
           j.status = "installed";
@@ -1437,7 +1579,7 @@ export class ShardEngine {
       const from = c.seq + 1;
       const upTo = Math.min(this.state.flushedSeq, from - 1 + maxSeqs);
       if (upTo < from) return Effect.succeed(null);
-      const tables = [...this.state.l0, ...this.state.l1].filter((t) => t.maxSeq >= from && t.minSeq <= upTo);
+      const tables = [...this.state.l0, ...this.state.runs.flatMap((r) => r.tables)].filter((t) => t.maxSeq >= from && t.minSeq <= upTo);
       return Effect.succeed({ shard: this.shard, name, from, upTo, tables, epoch: this.state.epoch });
     });
   }
@@ -1601,10 +1743,12 @@ export class ShardEngine {
       flushedSeq: s.flushedSeq,
       assignedSeq: this.assignedSeq,
       wals: s.wals.length,
+      format: s.v,
       l0: s.l0.length,
-      l1: s.l1.length,
+      l1: this.level1(s)?.tables.length ?? 0,
       l0Keys: s.l0.map((t) => t.id),
-      l1Keys: s.l1.map((t) => t.id),
+      l1Keys: (this.level1(s)?.tables ?? []).map((t) => t.id),
+      runs: s.runs.map((r) => ({ id: r.id, level: r.level, tables: r.tables.map((t) => t.id) })),
       receiptsSegments: s.receipts.length,
       receiptsInMemory: this.receipts.size,
       snapshots: s.snapshots,
@@ -1635,7 +1779,7 @@ export function changeStream(reader: TableReader, v: ReadView, from: number, to:
   const merged = mergeSources<ReadError>([
     ...v.mem.map((m) => fromIterator(m.range(start, undefined, to, from - 1))),
     ...v.l0.filter(inRange).map((t) => reader.iterate(t, start, undefined)),
-    ...v.l1.filter(inRange).map((t) => reader.iterate(t, start, undefined)),
+    ...v.runs.flat().filter(inRange).map((t) => reader.iterate(t, start, undefined)),
   ]);
   let ended = false;
   return Effect.gen(function* () {
@@ -1658,3 +1802,7 @@ export function changeStream(reader: TableReader, v: ReadView, from: number, to:
     return undefined;
   });
 }
+
+/** The refusal a v1 reader gets once a shard left format 1 (never a partial view). */
+const legacyRefused = (shard: number) =>
+  err.incompatible(`shard ${shard} uses the sorted-run layout; this reader only understands L0 + L1 views and must be upgraded (request view: 2)`, { shard, required: { view: 2 } });

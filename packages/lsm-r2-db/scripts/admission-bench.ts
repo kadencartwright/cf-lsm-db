@@ -106,7 +106,7 @@ const program = Effect.gen(function* () {
         for (let i = 0; i < ks.length; i += 500) yield* e.write(ks.slice(i, i + 500).map((k) => ({ kind: "put" as const, key: key(k), value: utf8(`v${round}-${k}`) })));
         yield* e.flush();
       }
-      yield* Effect.logInfo(`data: ${KEYS} keys, L1 ${e.state.l1.length}, L0 ${e.state.l0.length}`);
+      yield* Effect.logInfo(`data: ${KEYS} keys, L1 ${e.state.runs.reduce((a, r) => a + r.tables.length, 0)}, L0 ${e.state.l0.length}`);
     }),
   );
 

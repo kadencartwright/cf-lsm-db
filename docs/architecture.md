@@ -249,6 +249,11 @@ replay. Their absence never affects correctness.
   - The owner's synchronous fast path is unchanged. It reads the owner's
     current view, which nothing can collect while the owner is live.
 
+- **Layout format.** L0 plus sorted runs (`core/runs.ts`): format 1 is L0 + run
+  "L1" (v1 records and checkpoints); format 2 is explicit, irreversible
+  activation. v1 readers are refused with `IncompatibleFormat` rather than
+  given partial views. See docs/runs-format.md.
+
 ## 6. SST format v1
 
 - **Data blocks.** Each block holds records `[varint klen][key][u64 seq][u8 kind][varint vlen][value]`

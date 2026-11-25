@@ -294,6 +294,7 @@ const engineHandler = Effect.gen(function* () {
       if (op === "maintain") return yield* ok(s.maintain());
       if (op === "reset-counters") return yield* ok(s.resetCounters());
       if (op === "reclaim-history") return yield* ok(s.reclaimHistory());
+      if (op === "activate-runs") return yield* ok(s.activateRunFormat());
       if (op === "cursors" && parts.length === 3) {
         const b = yield* bodyJson<{ name: string; from?: "now" | number; pinsChanges?: boolean }>();
         return yield* ok(s.registerCursor(b.name, { from: b.from, pinsChanges: b.pinsChanges }));
@@ -334,6 +335,10 @@ const engineHandler = Effect.gen(function* () {
       return yield* ok(fromWire(() => st.testRestart(config)));
     }
     if (m === "GET" && op === "local") return yield* ok(fromWire(() => st.testLocalState()));
+    if (m === "POST" && op === "move-tables") {
+      const b = yield* bodyJson<{ ids: string[]; toLevel: number }>();
+      return yield* ok(fromWire(() => st.testMoveTables(shard, b.ids, b.toLevel)));
+    }
     if (m === "POST" && op === "range-cache") {
       const o = yield* bodyJson<Parameters<typeof st.testRangeCache>[0]>({});
       return yield* ok(fromWire(() => st.testRangeCache(o)));

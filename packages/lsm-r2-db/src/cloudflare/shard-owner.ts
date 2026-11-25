@@ -16,7 +16,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Effect, Exit, Scope, Semaphore } from "effect";
 import { runCompaction } from "../core/compactor.ts";
-import { type CompactionMessage, ShardEngine } from "../core/engine.ts";
+import { type CompactionMessage, ShardEngine, type ViewCaps, type WorkerCaps } from "../core/engine.ts";
 import { err, type SlateError } from "../core/errors.ts";
 import type { SstRef } from "../core/sst.ts";
 import { countingStore, type CountingStore, type FaultRule, faultStore, type FaultStore, r2Store } from "../core/store.ts";
@@ -260,18 +260,23 @@ export class ShardOwner extends DurableObject<Env> {
       }),
     );
   }
-  registerAttempt(shard: number, jobId: string, token: string, attempt: string) {
-    return this.with(shard, (e) => Effect.sync(() => e.registerAttempt(jobId, token, attempt)));
+  registerAttempt(shard: number, jobId: string, token: string, attempt: string, caps?: WorkerCaps) {
+    return this.with(shard, (e) => Effect.sync(() => e.registerAttempt(jobId, token, attempt, caps)));
   }
   installCompaction(shard: number, jobId: string, token: string, attempt: string, outputs: SstRef[]) {
     return this.with(shard, (e) => e.installCompaction(jobId, token, attempt, outputs));
+  }
+  /** Switch the shard to the sorted-run format (explicit, irreversible; see docs/runs-format.md). */
+  activateRunFormat(shard: number) {
+    return this.with(shard, (e) => e.activateRunFormat());
   }
   reclaimHistory(shard: number) {
     return this.with(shard, (e) => e.reclaimHistory());
   }
 
   // ---------------- reader leases ----------------
-  acquireReadLease(shard: number, o: { ttlMs?: number; minSeq?: number; minGen?: number; shared?: boolean } = {}) {
+  /** `view: 2` = the caller reads sorted-run views; absent = a v1 reader (refused once the shard left format 1). */
+  acquireReadLease(shard: number, o: { ttlMs?: number; minSeq?: number; minGen?: number; shared?: boolean } & ViewCaps = {}) {
     return this.with(shard, (e) => e.acquireReadLease(o));
   }
   renewReadLease(shard: number, id: string, ttlMs?: number) {
@@ -332,6 +337,10 @@ export class ShardOwner extends DurableObject<Env> {
     );
   }
   /** Drop this incarnation (as a crash would) and optionally change config for the next one. */
+  /** Trivial move of tables to a deeper level (format 2; layout experiments before a planner uses it). */
+  testMoveTables(shard: number, ids: string[], toLevel: number) {
+    return this.env.TEST_HOOKS === "1" ? this.with(shard, (e) => e.moveTables({ ids, toLevel })) : runWire(Effect.fail(err.invalid("test hooks disabled")));
+  }
   testRestart(config?: Partial<EngineConfig>) {
     return this.hook(() =>
       Effect.gen({ self: this }, function* () {
@@ -444,7 +453,7 @@ export const consumeCompactions = (batch: MessageBatch<CompactionMessage>, env: 
         const owner = shardClient(env, msg.shard);
         const out = yield* Effect.exit(
           runCompaction(store, msg, {
-            register: (j, t, a) => owner.registerAttempt(j, t, a),
+            register: (j, t, a, c) => owner.registerAttempt(j, t, a, c),
             install: (j, t, a, o) => owner.installCompaction(j, t, a, o),
           }),
         );

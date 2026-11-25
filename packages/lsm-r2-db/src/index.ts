@@ -30,9 +30,14 @@ export {
   type EngineMetrics,
   type InstallResult,
   type LeaseGrant,
+  type GrantView,
+  type ViewCaps,
+  type WorkerCaps,
+  grantRuns,
   ShardEngine,
   changeStream,
 } from "./core/engine.ts";
+export { type SortedRun, type RunChange, RunChangeError, applyRunChange, checkRuns } from "./core/runs.ts";
 export { runCompaction, type OwnerPort, type CompactionOutcome } from "./core/compactor.ts";
 export { SnapshotReader, ReadSession, type LeasePort, type ReaderOptions, type ReaderError } from "./core/reader.ts";
 export { readChanges } from "./core/changes.ts";

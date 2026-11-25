@@ -85,7 +85,7 @@ const program = Effect.gen(function* () {
           yield* e.flush();
         }
         // Table shape: blocks and tail bytes (tails read through a reader).
-        const tables = [...e.state.l0, ...e.state.l1];
+        const tables = [...e.state.l0, ...e.state.runs.flatMap((r) => r.tables)];
         let blocks = 0;
         for (const t of tables) blocks += (yield* e.reader.tail(t)).index.length;
         const tailBytes = tables.reduce((a, t) => a + (t.bytes - t.tailOffset), 0);

@@ -8,7 +8,7 @@ import { Deferred, Effect, Fiber } from "effect";
 import { fromUtf8, utf8 } from "../../src/core/bytes.ts";
 import { readChanges } from "../../src/core/changes.ts";
 import { runCompaction } from "../../src/core/compactor.ts";
-import { ShardEngine } from "../../src/core/engine.ts";
+import { grantRuns, ShardEngine } from "../../src/core/engine.ts";
 import { isSlateError } from "../../src/core/errors.ts";
 import { keys, loadChain } from "../../src/core/manifest.ts";
 import { collect } from "../../src/core/pull.ts";
@@ -62,7 +62,7 @@ describe("reader leases", () => {
       yield* fill(e, "a/", 40, 40);
       yield* e.flush();
       const sess = yield* reader(() => e).open(0, { autoRenew: false });
-      const leasedTables = [...sess.grant.view.l0, ...sess.grant.view.l1].map((t) => t.key);
+      const leasedTables = [...sess.grant.view.l0, ...grantRuns(sess.grant.view).flat()].map((t) => t.key);
       expect(leasedTables.length).toBe(2);
       // Compaction retires the leased tables after the lease generation.
       expect((yield* compact(e, mem))?.result.status).toBe("installed");
@@ -152,7 +152,7 @@ describe("reader leases", () => {
       const e2 = yield* open();
       cur = e2;
       expect(e2.state.readers.map((x) => x.id)).toContain(sess.grant.id);
-      const leasedTables = [...sess.grant.view.l0, ...sess.grant.view.l1].map((t) => t.key);
+      const leasedTables = [...sess.grant.view.l0, ...grantRuns(sess.grant.view).flat()].map((t) => t.key);
       expect((yield* compact(e2, mem))?.result.status).toBe("installed");
       clock.advance(9_950);
       yield* e2.gc({ orphans: false });
@@ -351,7 +351,7 @@ describe("consumer cursors and retention", () => {
             yield* e.flush();
           }
           yield* compact(e, mem);
-          const tables = [...e.state.l0, ...e.state.l1];
+          const tables = [...e.state.l0, ...e.state.runs.flatMap((r) => r.tables)];
           return (yield* collect(readChanges(mem, { from: 1, upTo: e.state.flushedSeq, tables }))).items.length;
         });
       expect(yield* run(true)).toBe(5);

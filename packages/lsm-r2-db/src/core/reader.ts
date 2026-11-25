@@ -18,7 +18,7 @@
  */
 import { Effect, type Scope } from "effect";
 import { isSlateError, type SlateError } from "./errors.ts";
-import type { LeaseGrant } from "./engine.ts";
+import { grantRuns, type LeaseGrant } from "./engine.ts";
 import { applyRecord, loadChain, readCommit, type ShardState, type WalRef } from "./manifest.ts";
 import { Memtable } from "./memtable.ts";
 import { guardedSource, storeSource, type TableTiers } from "./ranges.ts";
@@ -35,7 +35,8 @@ interface Cached {
 
 /** How a reader obtains leases (an owner RPC; reader-only clients need only read access to it). */
 export interface LeasePort<E = SlateError> {
-  acquire(shard: number, o: { ttlMs?: number; minSeq?: number; minGen?: number; shared?: boolean }): Effect.Effect<LeaseGrant, E>;
+  /** `view: 2` asks for a sorted-run view (this reader understands it); v1 readers omit it. */
+  acquire(shard: number, o: { ttlMs?: number; minSeq?: number; minGen?: number; shared?: boolean; view?: 2 }): Effect.Effect<LeaseGrant, E>;
   renew(shard: number, id: string, ttlMs?: number): Effect.Effect<{ expiresAt: number }, E>;
   release?(shard: number, id: string): Effect.Effect<unknown, E>;
 }
@@ -114,7 +115,7 @@ export class ReadSession {
   private view(): Effect.Effect<ReadView, ReaderError> {
     return Effect.gen({ self: this }, function* () {
       if (!this.tail) this.tail = yield* walTail(this.grant.view.wals, this.tables);
-      return { mem: [this.tail], l0: this.grant.view.l0, l1: this.grant.view.l1, atSeq: this.o.atSeq };
+      return { mem: [this.tail], l0: this.grant.view.l0, runs: grantRuns(this.grant.view), atSeq: this.o.atSeq };
     });
   }
 
@@ -217,13 +218,13 @@ export class SnapshotReader {
       const port = this.opts.leases;
       if (!port) return yield* Effect.fail(err.invalid("protected reads need a LeasePort"));
       const lift = <A>(e: Effect.Effect<A, unknown>) => e.pipe(Effect.mapError((x) => (isSlateError(x) ? x : err.unavailable(String((x as { message?: string })?.message ?? x)))));
-      let grant = yield* lift(port.acquire(shard, { ttlMs: o.ttlMs, minSeq: o.minSeq, shared: o.shared }));
+      let grant = yield* lift(port.acquire(shard, { ttlMs: o.ttlMs, minSeq: o.minSeq, shared: o.shared, view: 2 }));
       let atSeq = grant.seq;
       if (o.snapshotId) {
         let snap = grant.snapshots.find((x) => x.id === o.snapshotId);
         if (!snap) {
           // Shared grant may predate the snapshot: take a fresh dedicated lease.
-          grant = yield* lift(port.acquire(shard, { ttlMs: o.ttlMs, minSeq: o.minSeq, shared: false }));
+          grant = yield* lift(port.acquire(shard, { ttlMs: o.ttlMs, minSeq: o.minSeq, shared: false, view: 2 }));
           snap = grant.snapshots.find((x) => x.id === o.snapshotId);
         }
         if (!snap || snap.expiresAt <= this.now()) return yield* Effect.fail(err.snapExpired(`snapshot ${o.snapshotId} on shard ${shard} is not retained (expired, released, or unknown); open a new snapshot`));
@@ -257,7 +258,7 @@ export class SnapshotReader {
         }
         const r = yield* Effect.exit(
           Effect.gen({ self: this }, function* () {
-            const view: ReadView = { mem: [yield* this.tailOf(c)], l0: c.state.l0, l1: c.state.l1, atSeq: snap.seq };
+            const view: ReadView = { mem: [yield* this.tailOf(c)], l0: c.state.l0, runs: c.state.runs.map((r) => r.tables), atSeq: snap.seq };
             return yield* f(view);
           }),
         );
@@ -293,7 +294,7 @@ export class SnapshotReader {
         }
         const r = yield* Effect.exit(
           Effect.gen({ self: this }, function* () {
-            const v: ReadView = { mem: [yield* this.tailOf(c)], l0: c.state.l0, l1: c.state.l1, atSeq: c.state.lastSeq };
+            const v: ReadView = { mem: [yield* this.tailOf(c)], l0: c.state.l0, runs: c.state.runs.map((r) => r.tables), atSeq: c.state.lastSeq };
             return yield* viewGet(this.tables, v, key);
           }),
         );

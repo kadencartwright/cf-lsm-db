@@ -61,7 +61,7 @@ export default class SlateShard extends Rivet.DurableObject<SlateShard>()(
               // No queue on this platform: compaction runs in-process on the owner's node.
               dispatch: (msg) =>
                 Effect.sync(() => {
-                  Effect.runFork(Effect.ignore(runCompaction(store, msg, { register: (j, t, a) => Effect.sync(() => engine.registerAttempt(j, t, a)), install: (j, t, a, o) => engine.installCompaction(j, t, a, o) })));
+                  Effect.runFork(Effect.ignore(runCompaction(store, msg, { register: (j, t, a, c) => Effect.sync(() => engine.registerAttempt(j, t, a, c)), install: (j, t, a, o) => engine.installCompaction(j, t, a, o) })));
                 }),
             }).pipe(Scope.provide(scope), Effect.tapError(() => Scope.close(scope, Exit.void)));
             current = { engine, scope };

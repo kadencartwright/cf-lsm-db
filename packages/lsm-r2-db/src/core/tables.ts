@@ -488,10 +488,10 @@ export class TableReader {
 const hexOf = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
 /** Tables of a sorted, non-overlapping run that may intersect [start, end). */
-export function l1Overlapping(l1: readonly SstRef[], start?: Uint8Array, end?: Uint8Array): SstRef[] {
+export function l1Overlapping(run: readonly SstRef[], start?: Uint8Array, end?: Uint8Array): SstRef[] {
   const s = start ? hexOf(start) : undefined;
   const e = end ? hexOf(end) : undefined;
-  return l1.filter((t) => (s === undefined || t.maxKey >= s) && (e === undefined || t.minKey < e));
+  return run.filter((t) => (s === undefined || t.maxKey >= s) && (e === undefined || t.minKey < e));
 }
 
 /** Concatenated iteration over a sorted run. */
@@ -499,10 +499,12 @@ export function iterateRun(reader: TableReader, run: readonly SstRef[], start?: 
   return concat(l1Overlapping(run, start, end).map((t) => () => reader.iterate(t, start, end, readaheadBytes)));
 }
 
-export function pointTables(l0: readonly SstRef[], l1: readonly SstRef[], key: Uint8Array): SstRef[] {
+export function pointTables(l0: readonly SstRef[], runs: readonly (readonly SstRef[])[], key: Uint8Array): SstRef[] {
   const h = hexOf(key);
   const out = l0.filter((t) => t.minKey <= h && t.maxKey >= h);
-  const l1t = l1.find((t) => t.minKey <= h && t.maxKey >= h);
-  if (l1t) out.push(l1t);
+  for (const run of runs) {
+    const t = run.find((x) => x.minKey <= h && x.maxKey >= h);
+    if (t) out.push(t);
+  }
   return out;
 }

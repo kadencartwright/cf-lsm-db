@@ -26,6 +26,13 @@ export class Forbidden extends Schema.TaggedError<Forbidden>()("Forbidden", fiel
 export class Corruption extends Schema.TaggedError<Corruption>()("Corruption", fields) {}
 export class StaleJob extends Schema.TaggedError<StaleJob>()("StaleJob", fields) {}
 export class Crashed extends Schema.TaggedError<Crashed>()("Crashed", fields) {}
+/**
+ * The caller does not support the shard's layout format (e.g. a reader that only
+ * understands L0 + L1 asking for a view after sorted runs were activated). Never
+ * retried: the caller must be upgraded. (Callers that predate this tag decode it
+ * as an unknown error, which also fails closed.)
+ */
+export class IncompatibleFormat extends Schema.TaggedError<IncompatibleFormat>()("IncompatibleFormat", fields) {}
 
 /** Errors the engine and its hosts report to callers. */
 export const SlateError = Schema.Union([
@@ -44,6 +51,7 @@ export const SlateError = Schema.Union([
   Corruption,
   StaleJob,
   Crashed,
+  IncompatibleFormat,
 ]);
 export type SlateError = typeof SlateError.Type;
 export type SlateErrorCode = SlateError["_tag"];
@@ -65,6 +73,7 @@ export const statusOf: Record<SlateErrorCode, number> = {
   Corruption: 500,
   StaleJob: 409,
   Crashed: 503,
+  IncompatibleFormat: 426,
 };
 
 const tags = new Set<string>(Object.keys(statusOf));
@@ -101,4 +110,5 @@ export const err = {
   corrupt: (message: string) => new Corruption({ message }),
   staleJob: (message: string) => new StaleJob({ message }),
   crashed: (message: string) => new Crashed({ message }),
+  incompatible: (message: string, details?: unknown) => new IncompatibleFormat({ message, details }),
 };

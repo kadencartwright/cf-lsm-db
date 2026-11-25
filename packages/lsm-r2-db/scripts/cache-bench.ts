@@ -160,7 +160,7 @@ const program = Effect.gen(function* () {
         for (let i = 0; i < idx.length; i += batch) yield* e.write(idx.slice(i, i + batch).map((k) => ({ kind: "put" as const, key: key(k), value: utf8(`v${r}-${k}`) })));
         yield* e.flush();
       }
-      yield* Effect.logInfo(`data: ${KEYS} keys, L1 ${e.state.l1.length} tables, L0 ${e.state.l0.length} tables`);
+      yield* Effect.logInfo(`data: ${KEYS} keys, L1 ${e.state.runs.reduce((a, r) => a + r.tables.length, 0)} tables, L0 ${e.state.l0.length} tables`);
     }),
   );
 

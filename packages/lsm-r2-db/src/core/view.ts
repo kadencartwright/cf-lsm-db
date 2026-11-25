@@ -10,8 +10,10 @@ import type { Version } from "./types.ts";
 export interface ReadView {
   /** Newest first. Versions with seq > atSeq are ignored. */
   mem: Memtable[];
-  l0: SstRef[];
-  l1: SstRef[];
+  /** Overlapping tables, newest first. */
+  l0: readonly SstRef[];
+  /** Sorted runs in recency order (lowest level first); each non-overlapping and ordered by minKey. */
+  runs: readonly (readonly SstRef[])[];
   atSeq: number;
 }
 
@@ -25,7 +27,7 @@ export function viewGetSync(reader: TableReader, view: ReadView, key: Uint8Array
     const v = m.get(key, view.atSeq);
     if (v) return v;
   }
-  for (const t of pointTables(view.l0, view.l1, key)) {
+  for (const t of pointTables(view.l0, view.runs, key)) {
     if (t.minSeq > view.atSeq) continue;
     const v = reader.getCached(t, key, view.atSeq);
     if (v === MISS || v) return v;
@@ -43,7 +45,7 @@ export const viewGet = (reader: TableReader, view: ReadView, key: Uint8Array): E
         const v = m.get(key, view.atSeq);
         if (v) return v;
       }
-      for (const t of pointTables(view.l0, view.l1, key)) {
+      for (const t of pointTables(view.l0, view.runs, key)) {
         if (t.minSeq > view.atSeq) continue;
         const v = yield* reader.get(t, key, view.atSeq);
         if (v) return v;
@@ -73,7 +75,7 @@ export function viewVersions(reader: TableReader, view: ReadView, start?: Uint8A
   return mergeSources([
     ...view.mem.map((m) => fromIterator(m.range(start, end, view.atSeq))),
     ...view.l0.filter((t) => t.minSeq <= view.atSeq).map((t) => reader.iterate(t, start, end)),
-    iterateRun(reader, view.l1, start, end),
+    ...view.runs.map((run) => iterateRun(reader, run, start, end)),
   ], chunk);
 }
 

@@ -53,9 +53,9 @@ const fixture = Effect.gen(function* () {
     for (let i = parity; i < N; i += 2) yield* e.write([{ kind: "put", key: key(i), value: utf8(`v${i}`) }]);
     yield* e.flush();
   }
-  const view: ReadView = { mem: [], l0: e.state.l0, l1: e.state.l1, atSeq: e.state.lastSeq };
+  const view: ReadView = { mem: [], l0: e.state.l0, runs: e.state.runs.map((r) => r.tables), atSeq: e.state.lastSeq };
   for (let i = 0; i < N; i++) expect(value(yield* viewGet(e.reader, view, key(i)))).toBe(`v${i}`);
-  expect(view.l0.length + view.l1.length).toBeGreaterThan(1);
+  expect(view.l0.length + view.runs.flat().length).toBeGreaterThan(1);
   return { mem, warm, view, e };
 });
 
@@ -167,7 +167,7 @@ describe("local range tier", () => {
       expect(reader.stats.bulkReads).toBeGreaterThan(0);
       const before = tier.offers.length;
       const compaction = new TableReader(mem, new RangeCache(0), { local: tier });
-      for (const t of [...view.l0, ...view.l1]) {
+      for (const t of [...view.l0, ...view.runs.flat()]) {
         const pull = compaction.iterate(t, undefined, undefined, 1 << 20);
         while (yield* pull);
       }
@@ -285,7 +285,7 @@ describe("admission policies and scans", () => {
       const e = yield* ShardEngine.open({ store: mem, shard: 0, config: smallConfig(), cache: new RangeCache(0) });
       yield* e.write(Array.from({ length: 400 }, (_, i) => ({ kind: "put" as const, key: key(i), value: utf8(`v${i}`) })));
       yield* e.flush();
-      const view: ReadView = { mem: [], l0: e.state.l0, l1: e.state.l1, atSeq: e.state.lastSeq };
+      const view: ReadView = { mem: [], l0: e.state.l0, runs: e.state.runs.map((r) => r.tables), atSeq: e.state.lastSeq };
       const r = new TableReader(mem, new RangeCache(0));
       const page = yield* viewScan(r, view, { start: key(20), limit: 3 });
       expect(page.items.map((x) => fromUtf8(x.key))).toEqual([20, 21, 22].map((i) => fromUtf8(key(i))));
