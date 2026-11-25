@@ -116,52 +116,7 @@ export const defaultConfig: EngineConfig = {
   maxBatchOps: 1000,
 };
 
-export class SlateError extends Error {
-  constructor(
-    readonly code: SlateErrorCode,
-    message: string,
-    readonly status: number,
-    readonly details?: unknown,
-  ) {
-    super(message);
-    this.name = `SlateError(${code})`;
-  }
-  toJSON() {
-    return { error: this.code, message: this.message, details: this.details };
-  }
-}
-
-export type SlateErrorCode =
-  | "InvalidRequest"
-  | "IdempotencyKeyReused"
-  | "Backpressure"
-  | "Fenced"
-  | "Ambiguous"
-  | "Unavailable"
-  | "SequenceNotReached"
-  | "SnapshotExpired"
-  | "SnapshotNotFound"
-  | "LeaseExpired"
-  | "Unauthorized"
-  | "Forbidden"
-  | "Corruption"
-  | "StaleJob"
-  | "Crashed";
-
-export const err = {
-  invalid: (m: string) => new SlateError("InvalidRequest", m, 400),
-  idem: (m: string) => new SlateError("IdempotencyKeyReused", m, 422),
-  backpressure: (m: string) => new SlateError("Backpressure", m, 503),
-  fenced: (m: string, d?: unknown) => new SlateError("Fenced", m, 503, d),
-  ambiguous: (m: string) => new SlateError("Ambiguous", m, 503),
-  unavailable: (m: string) => new SlateError("Unavailable", m, 503),
-  seq: (m: string) => new SlateError("SequenceNotReached", m, 409),
-  snapExpired: (m: string) => new SlateError("SnapshotExpired", m, 410),
-  snapMissing: (m: string) => new SlateError("SnapshotNotFound", m, 404),
-  leaseExpired: (m: string) => new SlateError("LeaseExpired", m, 410),
-  corrupt: (m: string) => new SlateError("Corruption", m, 500),
-  staleJob: (m: string) => new SlateError("StaleJob", m, 409),
-};
+export { err, isSlateError, SlateError, type SlateErrorCode, statusOf } from "./errors.ts";
 
 export interface WriteReceipt {
   shard: number;

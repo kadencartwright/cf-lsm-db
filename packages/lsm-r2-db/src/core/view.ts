@@ -1,8 +1,10 @@
 /** Read views shared by the owner (current reads) and the independent snapshot reader. */
+import { Effect } from "effect";
 import type { Memtable } from "./memtable.ts";
-import { mergeSources, visible, type VersionSource } from "./merge.ts";
+import { mergeSources, visible } from "./merge.ts";
+import { collect, fromIterator, type Pull } from "./pull.ts";
 import type { SstRef } from "./sst.ts";
-import { iterateRun, pointTables, type TableReader } from "./tables.ts";
+import { iterateRun, MISS, pointTables, type ReadError, type TableReader } from "./tables.ts";
 import type { Version } from "./types.ts";
 
 export interface ReadView {
@@ -13,19 +15,42 @@ export interface ReadView {
   atSeq: number;
 }
 
-export async function viewGet(reader: TableReader, view: ReadView, key: Uint8Array): Promise<Version | undefined> {
+/**
+ * Newest visible version of `key` using only memory and cached table ranges:
+ * the version (or undefined when absent), or MISS when a table range must be read.
+ * Sources hold disjoint, decreasing seq ranges, so the first hit is the newest.
+ */
+export function viewGetSync(reader: TableReader, view: ReadView, key: Uint8Array): Version | undefined | typeof MISS {
   for (const m of view.mem) {
     const v = m.get(key, view.atSeq);
     if (v) return v;
   }
-  // Sources hold disjoint, decreasing seq ranges, so the first hit is the newest visible version.
   for (const t of pointTables(view.l0, view.l1, key)) {
     if (t.minSeq > view.atSeq) continue;
-    const v = await reader.get(t, key, view.atSeq);
-    if (v) return v;
+    const v = reader.getCached(t, key, view.atSeq);
+    if (v === MISS || v) return v;
   }
   return undefined;
 }
+
+/** Newest visible version of `key` (memory and cache first; table reads on a miss). */
+export const viewGet = (reader: TableReader, view: ReadView, key: Uint8Array): Effect.Effect<Version | undefined, ReadError> =>
+  Effect.suspend(() => {
+    const hit = viewGetSync(reader, view, key);
+    if (hit !== MISS) return Effect.succeed(hit);
+    return Effect.gen(function* () {
+      for (const m of view.mem) {
+        const v = m.get(key, view.atSeq);
+        if (v) return v;
+      }
+      for (const t of pointTables(view.l0, view.l1, key)) {
+        if (t.minSeq > view.atSeq) continue;
+        const v = yield* reader.get(t, key, view.atSeq);
+        if (v) return v;
+      }
+      return undefined;
+    });
+  });
 
 export interface ScanOptions {
   start?: Uint8Array;
@@ -39,16 +64,14 @@ export interface ScanResult {
   more: boolean;
 }
 
-export async function viewScan(reader: TableReader, view: ReadView, o: ScanOptions): Promise<ScanResult> {
-  const sources: VersionSource[] = [
-    ...view.mem.map((m) => m.range(o.start, o.end, view.atSeq)),
-    ...view.l0.filter((t) => t.minSeq <= view.atSeq).map((t) => reader.iterate(t, o.start, o.end)),
-    iterateRun(reader, view.l1, o.start, o.end),
-  ];
-  const items: ScanResult["items"] = [];
-  for await (const kv of visible(mergeSources(sources), view.atSeq)) {
-    if (items.length === o.limit) return { items, more: true };
-    items.push(kv);
-  }
-  return { items, more: false };
+/** All versions of a view for keys in [start, end), merged in composite order. */
+export function viewVersions(reader: TableReader, view: ReadView, start?: Uint8Array, end?: Uint8Array): Pull<Version, ReadError> {
+  return mergeSources([
+    ...view.mem.map((m) => fromIterator(m.range(start, end, view.atSeq))),
+    ...view.l0.filter((t) => t.minSeq <= view.atSeq).map((t) => reader.iterate(t, start, end)),
+    iterateRun(reader, view.l1, start, end),
+  ]);
 }
+
+export const viewScan = (reader: TableReader, view: ReadView, o: ScanOptions): Effect.Effect<ScanResult, ReadError> =>
+  collect(visible(viewVersions(reader, view, o.start, o.end), view.atSeq), o.limit);

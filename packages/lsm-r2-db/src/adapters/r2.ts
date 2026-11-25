@@ -1,2 +1,2 @@
 /** Cloudflare R2 binding adapter (conditional create via onlyIf etagDoesNotMatch:*). */
-export { R2Store } from "../core/store.ts";
+export { layerR2, r2Store } from "../core/store.ts";

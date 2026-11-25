@@ -1,2 +1,2 @@
 /** In-memory adapter (tests, examples, embedding). Not durable. */
-export { MemStore } from "../core/store.ts";
+export { layerMemory, type MemStore, memStore } from "../core/store.ts";

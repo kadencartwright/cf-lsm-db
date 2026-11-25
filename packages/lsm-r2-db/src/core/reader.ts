@@ -12,17 +12,19 @@
  *
  * Best-effort mode (no LeasePort, R2-only): the reader folds the commit chain
  * itself and is protected only by the owner's gcGraceMs. A collected object is
- * detected (MissingObjectError) and the read retries on a refreshed manifest.
+ * detected (MissingObject) and the read retries on a refreshed manifest.
  */
-import { CorruptionError, sha256Hex } from "./bytes.ts";
-import { decodeWal } from "./log.ts";
+import { Effect, type Scope } from "effect";
+import { sha256Hex } from "./bytes.ts";
+import { isSlateError, MissingObject, type SlateError } from "./errors.ts";
 import type { LeaseGrant } from "./engine.ts";
+import { decodeWal } from "./log.ts";
 import { applyRecord, loadChain, readCommit, type ShardState, type WalRef } from "./manifest.ts";
 import { Memtable } from "./memtable.ts";
-import type { ByteRange, ObjectStore } from "./store.ts";
-import { isolateCache, MissingObjectError, RangeCache, TableReader } from "./tables.ts";
+import type { ByteRange, ListOptions, ObjectStoreShape } from "./store.ts";
+import { decode, isolateCache, type RangeCache, type ReadError, TableReader } from "./tables.ts";
 import { err } from "./types.ts";
-import { type ReadView, type ScanOptions, viewGet, viewScan } from "./view.ts";
+import { type ReadView, type ScanOptions, type ScanResult, viewGet, viewScan } from "./view.ts";
 
 interface Cached {
   state: ShardState;
@@ -31,10 +33,10 @@ interface Cached {
 }
 
 /** How a reader obtains leases (an owner RPC; reader-only clients need only read access to it). */
-export interface LeasePort {
-  acquire(shard: number, o: { ttlMs?: number; minSeq?: number; minGen?: number; shared?: boolean }): Promise<LeaseGrant>;
-  renew(shard: number, id: string, ttlMs?: number): Promise<{ expiresAt: number }>;
-  release?(shard: number, id: string): Promise<unknown>;
+export interface LeasePort<E = SlateError> {
+  acquire(shard: number, o: { ttlMs?: number; minSeq?: number; minGen?: number; shared?: boolean }): Effect.Effect<LeaseGrant, E>;
+  renew(shard: number, id: string, ttlMs?: number): Effect.Effect<{ expiresAt: number }, E>;
+  release?(shard: number, id: string): Effect.Effect<unknown, E>;
 }
 
 export interface ReaderOptions {
@@ -42,37 +44,25 @@ export interface ReaderOptions {
   maxManifestAgeMs: number;
   clock?: () => number;
   /** Protected mode. */
-  leases?: LeasePort;
+  leases?: LeasePort<unknown>;
   /** Owner's historyRetainMs (default 1h): a cached manifest older than this is reloaded, not walked forward. */
   historyRetainMs?: number;
 }
 
-/** Store wrapper that checks the session's lease before every fetch. */
-class GuardedStore implements ObjectStore {
-  constructor(
-    private readonly inner: ObjectStore,
-    private readonly guard: () => Promise<void>,
-  ) {}
-  async get(key: string, range?: ByteRange) {
-    await this.guard();
-    return this.inner.get(key, range);
-  }
-  async head(key: string) {
-    await this.guard();
-    return this.inner.head(key);
-  }
-  put(): Promise<void> {
-    throw new Error("read-only");
-  }
-  putIfAbsent(): Promise<boolean> {
-    throw new Error("read-only");
-  }
-  list(prefix: string, opts?: { startAfter?: string; cursor?: string; limit?: number }) {
-    return this.inner.list(prefix, opts);
-  }
-  delete(): Promise<void> {
-    throw new Error("read-only");
-  }
+/** Errors of reader operations. */
+export type ReaderError = SlateError | ReadError;
+
+/** Store view that checks the session's lease before every fetch (read-only). */
+function guardedStore(inner: ObjectStoreShape, guard: Effect.Effect<void, SlateError>): ObjectStoreShape {
+  const readOnly = Effect.die(new Error("read-only store"));
+  return {
+    get: (key: string, range?: ByteRange) => guard.pipe(Effect.andThen(inner.get(key, range))) as never,
+    head: (key: string) => guard.pipe(Effect.andThen(inner.head(key))) as never,
+    put: () => readOnly,
+    putIfAbsent: () => readOnly,
+    list: (prefix: string, opts?: ListOptions) => inner.list(prefix, opts),
+    delete: () => readOnly,
+  };
 }
 
 /**
@@ -86,14 +76,14 @@ export class ReadSession {
   private closed = false;
   stats = { renewals: 0, guardChecks: 0 };
   constructor(
-    private readonly store: ObjectStore,
+    private readonly store: ObjectStoreShape,
     public grant: LeaseGrant,
-    private readonly port: LeasePort,
+    private readonly port: LeasePort<unknown>,
     private readonly cache: RangeCache,
     private readonly now: () => number,
     private readonly o: { autoRenew: boolean; ttlMs?: number; atSeq: number },
   ) {
-    this.tables = new TableReader(new GuardedStore(store, () => this.guard()), cache);
+    this.tables = new TableReader(guardedStore(store, this.guard()), cache);
   }
   get atSeq() {
     return this.o.atSeq;
@@ -102,81 +92,86 @@ export class ReadSession {
     return this.grant.expiresAt;
   }
 
-  /** Throws LeaseExpired unless the lease (minus skew) still protects the view. */
-  async guard() {
-    this.stats.guardChecks++;
-    if (this.closed) throw err.leaseExpired("read session closed");
-    if (this.now() < this.grant.expiresAt - this.grant.skewMs) return;
-    if (!this.o.autoRenew) throw err.leaseExpired(`reader lease ${this.grant.id} expired; reopen the read`);
-    try {
-      const r = await this.port.renew(this.grant.shard, this.grant.id, this.o.ttlMs);
-      this.grant = { ...this.grant, expiresAt: r.expiresAt };
-      this.stats.renewals++;
-    } catch (x) {
-      throw err.leaseExpired(`reader lease ${this.grant.id} could not be renewed (${String((x as Error)?.message ?? x)}); reopen the read`);
-    }
-    if (this.now() >= this.grant.expiresAt - this.grant.skewMs) throw err.leaseExpired(`reader lease ${this.grant.id} expired; reopen the read`);
+  /** Fails with LeaseExpired unless the lease (minus skew) still protects the view. */
+  guard(): Effect.Effect<void, SlateError> {
+    const self = this;
+    return Effect.gen(function* () {
+      self.stats.guardChecks++;
+      if (self.closed) return yield* Effect.fail(err.leaseExpired("read session closed"));
+      if (self.now() < self.grant.expiresAt - self.grant.skewMs) return;
+      if (!self.o.autoRenew) return yield* Effect.fail(err.leaseExpired(`reader lease ${self.grant.id} expired; reopen the read`));
+      const r = yield* self.port
+        .renew(self.grant.shard, self.grant.id, self.o.ttlMs)
+        .pipe(Effect.mapError((x) => err.leaseExpired(`reader lease ${self.grant.id} could not be renewed (${String((x as { message?: string })?.message ?? x)}); reopen the read`)));
+      self.grant = { ...self.grant, expiresAt: r.expiresAt };
+      self.stats.renewals++;
+      if (self.now() >= self.grant.expiresAt - self.grant.skewMs) return yield* Effect.fail(err.leaseExpired(`reader lease ${self.grant.id} expired; reopen the read`));
+    });
   }
 
   /** Explicit renewal for callers that pause between pages. */
-  async renew() {
-    const r = await this.port.renew(this.grant.shard, this.grant.id, this.o.ttlMs);
-    this.grant = { ...this.grant, expiresAt: r.expiresAt };
-    this.stats.renewals++;
-    return r;
+  renew() {
+    return this.port.renew(this.grant.shard, this.grant.id, this.o.ttlMs).pipe(
+      Effect.tap((r) =>
+        Effect.sync(() => {
+          this.grant = { ...this.grant, expiresAt: r.expiresAt };
+          this.stats.renewals++;
+        }),
+      ),
+    );
   }
 
-  private async view(): Promise<ReadView> {
-    if (!this.tail) this.tail = await walTail(this.grant.view.wals, this.store, this.cache, () => this.guard());
-    return { mem: [this.tail], l0: this.grant.view.l0, l1: this.grant.view.l1, atSeq: this.o.atSeq };
-  }
-
-  private async run<T>(f: (v: ReadView) => Promise<T>): Promise<T> {
-    try {
-      return await f(await this.view());
-    } catch (x) {
-      if (x instanceof MissingObjectError) {
-        await this.guard(); // expired → LeaseExpired
-        throw err.corrupt(`object ${x.key} of a leased view is missing (lease ${this.grant.id} live)`);
-      }
-      throw x;
-    }
-  }
-
-  async get(key: Uint8Array) {
-    return this.run(async (v) => {
-      const r = await viewGet(this.tables, v, key);
-      return r && r.value !== null ? r.value : null;
+  private view(): Effect.Effect<ReadView, ReaderError> {
+    return Effect.gen({ self: this }, function* () {
+      if (!this.tail) this.tail = yield* walTail(this.grant.view.wals, this.store, this.cache, this.guard());
+      return { mem: [this.tail], l0: this.grant.view.l0, l1: this.grant.view.l1, atSeq: this.o.atSeq };
     });
   }
-  scan(o: ScanOptions) {
+
+  private run<A>(f: (v: ReadView) => Effect.Effect<A, ReaderError>): Effect.Effect<A, ReaderError> {
+    return this.view().pipe(
+      Effect.flatMap(f),
+      Effect.catchTag("MissingObject", (x) => this.guard().pipe(Effect.andThen(Effect.fail(err.corrupt(`object ${x.key} of a leased view is missing (lease ${this.grant.id} live)`))))),
+    );
+  }
+
+  get(key: Uint8Array): Effect.Effect<Uint8Array | null, ReaderError> {
+    return this.run((v) => viewGet(this.tables, v, key).pipe(Effect.map((r) => (r && r.value !== null ? r.value : null))));
+  }
+  scan(o: ScanOptions): Effect.Effect<ScanResult, ReaderError> {
     return this.run((v) => viewScan(this.tables, v, o));
   }
-  async close() {
-    if (this.closed) return;
-    this.closed = true;
-    if (!this.grant.shared) await this.port.release?.(this.grant.shard, this.grant.id).catch(() => undefined);
+  close(): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      if (this.closed) return Effect.void;
+      this.closed = true;
+      if (this.grant.shared || !this.port.release) return Effect.void;
+      return this.port.release(this.grant.shard, this.grant.id).pipe(Effect.ignore);
+    });
   }
 }
 
-async function walTail(wals: WalRef[], store: ObjectStore, cache: RangeCache, guard?: () => Promise<void>): Promise<Memtable> {
-  const m = new Memtable();
-  for (const w of wals) {
-    // WAL objects are immutable: decoded entries are cached by object identity.
-    const ck = `wal:${w.key}#${w.sha256}`;
-    let entries = cache.get<ReturnType<typeof decodeWal>>(ck);
-    if (!entries) {
-      await guard?.();
-      const b = await store.get(w.key);
-      if (!b) throw new MissingObjectError(w.key);
-      if ((await sha256Hex(b)) !== w.sha256) throw new CorruptionError(`WAL ${w.key} hash mismatch`);
-      entries = decodeWal(b);
-      cache.set(ck, entries, b.length * 2);
+const walTail = (wals: WalRef[], store: ObjectStoreShape, cache: RangeCache, guard?: Effect.Effect<void, SlateError>): Effect.Effect<Memtable, ReaderError> =>
+  Effect.gen(function* () {
+    const m = new Memtable();
+    for (const w of wals) {
+      // WAL objects are immutable: decoded entries are cached by object identity.
+      const ck = `wal:${w.key}#${w.sha256}`;
+      let entries = cache.get<ReturnType<typeof decodeWal>>(ck);
+      if (!entries) {
+        if (guard) yield* guard;
+        const b = yield* store.get(w.key);
+        if (!b) return yield* Effect.fail(new MissingObject({ key: w.key }));
+        if ((yield* sha256Hex(b)) !== w.sha256) return yield* Effect.fail(err.corrupt(`WAL ${w.key} hash mismatch`));
+        entries = yield* decode(() => decodeWal(b));
+        cache.set(ck, entries, b.length * 2);
+      }
+      for (const e of entries) m.apply(e.seq, e.ops);
     }
-    for (const e of entries) m.apply(e.seq, e.ops);
-  }
-  return m;
-}
+    return m;
+  });
+
+const isMissing = (x: unknown) => (x as { _tag?: string } | null)?._tag === "MissingObject";
 
 export class SnapshotReader {
   private manifests = new Map<number, Cached>();
@@ -185,7 +180,7 @@ export class SnapshotReader {
   stats = { manifestLoads: 0, manifestRefreshes: 0, walLoads: 0 };
 
   constructor(
-    private readonly store: ObjectStore,
+    private readonly store: ObjectStoreShape,
     private readonly opts: ReaderOptions,
     private readonly cache: RangeCache = isolateCache,
   ) {
@@ -194,97 +189,107 @@ export class SnapshotReader {
   }
 
   /** Current published manifest, refreshed by probing the next commit slots. */
-  async manifest(shard: number, force = false): Promise<Cached> {
-    const c = this.manifests.get(shard);
-    const now = this.now();
-    if (c && !force && now - c.loadedAt < this.opts.maxManifestAgeMs) return c;
-    let state: ShardState;
-    // History older than historyRetainMs may be reclaimed: only walk forward from a recent manifest.
-    if (c && now - c.loadedAt < (this.opts.historyRetainMs ?? 3_600_000) - 10_000) {
-      this.stats.manifestRefreshes++;
-      state = c.state;
-      for (;;) {
-        const r = await readCommit(this.store, shard, state.gen + 1);
-        if (!r) break;
-        state = applyRecord(state, r.record, r.hash);
-        if (state.gen - c.state.gen > 256) {
-          // Far behind: reload from the newest checkpoint instead of walking.
-          state = (await loadChain(this.store, shard)).state;
-          break;
+  manifest(shard: number, force = false): Effect.Effect<Cached, ReaderError> {
+    return Effect.gen({ self: this }, function* () {
+      const c = this.manifests.get(shard);
+      const now = this.now();
+      if (c && !force && now - c.loadedAt < this.opts.maxManifestAgeMs) return c;
+      let state: ShardState;
+      // History older than historyRetainMs may be reclaimed: only walk forward from a recent manifest.
+      if (c && now - c.loadedAt < (this.opts.historyRetainMs ?? 3_600_000) - 10_000) {
+        this.stats.manifestRefreshes++;
+        state = c.state;
+        for (;;) {
+          const r = yield* readCommit(this.store, shard, state.gen + 1);
+          if (!r) break;
+          const prev = state;
+          state = yield* decode(() => applyRecord(prev, r.record, r.hash));
+          if (state.gen - c.state.gen > 256) {
+            // Far behind: reload from the newest checkpoint instead of walking.
+            state = (yield* loadChain(this.store, shard)).state;
+            break;
+          }
         }
+      } else {
+        this.stats.manifestLoads++;
+        state = (yield* loadChain(this.store, shard)).state;
       }
-    } else {
-      this.stats.manifestLoads++;
-      state = (await loadChain(this.store, shard)).state;
-    }
-    const next: Cached = { state, loadedAt: now, tail: c && c.state.hash === state.hash ? c.tail : undefined };
-    this.manifests.set(shard, next);
-    return next;
+      const next: Cached = { state, loadedAt: now, tail: c && c.state.hash === state.hash ? c.tail : undefined };
+      this.manifests.set(shard, next);
+      return next;
+    });
   }
 
-  private async tailOf(c: Cached): Promise<Memtable> {
-    if (c.tail) return c.tail;
+  private tailOf(c: Cached): Effect.Effect<Memtable, ReaderError> {
+    if (c.tail) return Effect.succeed(c.tail);
     this.stats.walLoads += c.state.wals.length;
-    c.tail = await walTail(c.state.wals, this.store, this.cache);
-    return c.tail;
+    return walTail(c.state.wals, this.store, this.cache).pipe(Effect.tap((t) => Effect.sync(() => void (c.tail = t))));
   }
 
   /**
    * Open a leased read session (protected mode). With `snapshotId`, reads at the
-   * snapshot's seq; otherwise at the lease's committed seq (>= minSeq).
+   * snapshot's seq; otherwise at the lease's committed seq (>= minSeq). Close it
+   * with `close()`, or use `session` for a scoped one.
    */
-  async open(shard: number, o: { snapshotId?: string; minSeq?: number; ttlMs?: number; autoRenew?: boolean; shared?: boolean } = {}): Promise<ReadSession> {
-    const port = this.opts.leases;
-    if (!port) throw err.invalid("protected reads need a LeasePort");
-    let grant = await port.acquire(shard, { ttlMs: o.ttlMs, minSeq: o.minSeq, shared: o.shared });
-    let atSeq = grant.seq;
-    if (o.snapshotId) {
-      let snap = grant.snapshots.find((x) => x.id === o.snapshotId);
-      if (!snap) {
-        // Shared grant may predate the snapshot: take a fresh dedicated lease.
-        grant = await port.acquire(shard, { ttlMs: o.ttlMs, minSeq: o.minSeq, shared: false });
-        snap = grant.snapshots.find((x) => x.id === o.snapshotId);
+  open(shard: number, o: { snapshotId?: string; minSeq?: number; ttlMs?: number; autoRenew?: boolean; shared?: boolean } = {}): Effect.Effect<ReadSession, ReaderError> {
+    return Effect.gen({ self: this }, function* () {
+      const port = this.opts.leases;
+      if (!port) return yield* Effect.fail(err.invalid("protected reads need a LeasePort"));
+      const lift = <A>(e: Effect.Effect<A, unknown>) => e.pipe(Effect.mapError((x) => (isSlateError(x) ? x : err.unavailable(String((x as { message?: string })?.message ?? x)))));
+      let grant = yield* lift(port.acquire(shard, { ttlMs: o.ttlMs, minSeq: o.minSeq, shared: o.shared }));
+      let atSeq = grant.seq;
+      if (o.snapshotId) {
+        let snap = grant.snapshots.find((x) => x.id === o.snapshotId);
+        if (!snap) {
+          // Shared grant may predate the snapshot: take a fresh dedicated lease.
+          grant = yield* lift(port.acquire(shard, { ttlMs: o.ttlMs, minSeq: o.minSeq, shared: false }));
+          snap = grant.snapshots.find((x) => x.id === o.snapshotId);
+        }
+        if (!snap || snap.expiresAt <= this.now()) return yield* Effect.fail(err.snapExpired(`snapshot ${o.snapshotId} on shard ${shard} is not retained (expired, released, or unknown); open a new snapshot`));
+        atSeq = snap.seq;
       }
-      if (!snap || snap.expiresAt <= this.now())
-        throw err.snapExpired(`snapshot ${o.snapshotId} on shard ${shard} is not retained (expired, released, or unknown); open a new snapshot`);
-      atSeq = snap.seq;
-    }
-    return new ReadSession(this.store, grant, port, this.cache, this.now, { autoRenew: o.autoRenew ?? true, ttlMs: o.ttlMs, atSeq });
+      return new ReadSession(this.store, grant, port, this.cache, this.now, { autoRenew: o.autoRenew ?? true, ttlMs: o.ttlMs, atSeq });
+    });
   }
 
-  private async leased<T>(shard: number, o: { snapshotId?: string; minSeq?: number }, f: (s: ReadSession) => Promise<T>) {
-    const sess = await this.open(shard, o);
-    try {
-      return { result: await f(sess), seq: sess.atSeq, expiresAt: sess.expiresAt, gen: sess.grant.gen };
-    } finally {
-      await sess.close();
-    }
+  /** A read session closed (its dedicated lease released) when the scope closes. */
+  session(shard: number, o: Parameters<SnapshotReader["open"]>[1] = {}): Effect.Effect<ReadSession, ReaderError, Scope.Scope> {
+    return Effect.acquireRelease(this.open(shard, o), (s) => s.close());
   }
 
-  private async withSnapshot<T>(shard: number, snapshotId: string, f: (v: ReadView) => Promise<T>) {
-    for (let i = 0; ; i++) {
-      const c = await this.manifest(shard, i > 0);
-      const snap = c.state.snapshots.find((s) => s.id === snapshotId);
-      if (!snap || snap.expiresAt <= this.now()) {
-        if (i === 0) continue; // maybe created after our cached manifest
-        throw err.snapExpired(`snapshot ${snapshotId} on shard ${shard} is not retained (expired, released, or unknown); open a new snapshot`);
+  private leased<A>(shard: number, o: { snapshotId?: string; minSeq?: number }, f: (s: ReadSession) => Effect.Effect<A, ReaderError>) {
+    return Effect.acquireUseRelease(
+      this.open(shard, o),
+      (sess) => f(sess).pipe(Effect.map((result) => ({ result, seq: sess.atSeq, expiresAt: sess.expiresAt, gen: sess.grant.gen }))),
+      (sess) => sess.close(),
+    );
+  }
+
+  private withSnapshot<A>(shard: number, snapshotId: string, f: (v: ReadView) => Effect.Effect<A, ReaderError>): Effect.Effect<{ result: A; seq: number; expiresAt: number; gen: number }, ReaderError> {
+    return Effect.gen({ self: this }, function* () {
+      for (let i = 0; ; i++) {
+        const c = yield* this.manifest(shard, i > 0);
+        const snap = c.state.snapshots.find((s) => s.id === snapshotId);
+        if (!snap || snap.expiresAt <= this.now()) {
+          if (i === 0) continue; // maybe created after our cached manifest
+          return yield* Effect.fail(err.snapExpired(`snapshot ${snapshotId} on shard ${shard} is not retained (expired, released, or unknown); open a new snapshot`));
+        }
+        const r = yield* Effect.exit(
+          Effect.gen({ self: this }, function* () {
+            const view: ReadView = { mem: [yield* this.tailOf(c)], l0: c.state.l0, l1: c.state.l1, atSeq: snap.seq };
+            return yield* f(view);
+          }),
+        );
+        if (r._tag === "Success") return { result: r.value, seq: snap.seq, expiresAt: snap.expiresAt, gen: c.state.gen };
+        if (i < 3 && r.cause.reasons.some((x) => x._tag === "Fail" && isMissing(x.error))) continue; // superseded file collected: refresh manifest
+        return yield* Effect.failCause(r.cause);
       }
-      try {
-        const view: ReadView = { mem: [await this.tailOf(c)], l0: c.state.l0, l1: c.state.l1, atSeq: snap.seq };
-        return { result: await f(view), seq: snap.seq, expiresAt: snap.expiresAt, gen: c.state.gen };
-      } catch (x) {
-        if (x instanceof MissingObjectError && i < 3) continue; // superseded file collected: refresh manifest
-        throw x;
-      }
-    }
+    });
   }
 
   getAt(shard: number, snapshotId: string, key: Uint8Array) {
     if (this.opts.leases) return this.leased(shard, { snapshotId }, (s) => s.get(key));
-    return this.withSnapshot(shard, snapshotId, async (v) => {
-      const r = await viewGet(this.tables, v, key);
-      return r && r.value !== null ? r.value : null;
-    });
+    return this.withSnapshot(shard, snapshotId, (v) => viewGet(this.tables, v, key).pipe(Effect.map((r) => (r && r.value !== null ? r.value : null))));
   }
 
   scanAt(shard: number, snapshotId: string, o: ScanOptions) {
@@ -293,25 +298,28 @@ export class SnapshotReader {
   }
 
   /** Read the latest *published* state (bounded staleness), optionally requiring a session watermark. */
-  async getPublished(shard: number, key: Uint8Array, minSeq = 0) {
-    if (this.opts.leases) {
-      const r = await this.leased(shard, { minSeq }, (s) => s.get(key));
-      return { value: r.result, seq: r.seq, gen: r.gen };
-    }
-    for (let i = 0; ; i++) {
-      const c = await this.manifest(shard, i > 0);
-      if (c.state.lastSeq < minSeq) {
-        if (i < 3) continue;
-        throw err.seq(`published seq ${c.state.lastSeq} < required ${minSeq}`);
+  getPublished(shard: number, key: Uint8Array, minSeq = 0): Effect.Effect<{ value: Uint8Array | null; seq: number; gen: number }, ReaderError> {
+    return Effect.gen({ self: this }, function* () {
+      if (this.opts.leases) {
+        const r = yield* this.leased(shard, { minSeq }, (s) => s.get(key));
+        return { value: r.result, seq: r.seq, gen: r.gen };
       }
-      try {
-        const v: ReadView = { mem: [await this.tailOf(c)], l0: c.state.l0, l1: c.state.l1, atSeq: c.state.lastSeq };
-        const r = await viewGet(this.tables, v, key);
-        return { value: r && r.value !== null ? r.value : null, seq: c.state.lastSeq, gen: c.state.gen };
-      } catch (x) {
-        if (x instanceof MissingObjectError && i < 3) continue;
-        throw x;
+      for (let i = 0; ; i++) {
+        const c = yield* this.manifest(shard, i > 0);
+        if (c.state.lastSeq < minSeq) {
+          if (i < 3) continue;
+          return yield* Effect.fail(err.seq(`published seq ${c.state.lastSeq} < required ${minSeq}`));
+        }
+        const r = yield* Effect.exit(
+          Effect.gen({ self: this }, function* () {
+            const v: ReadView = { mem: [yield* this.tailOf(c)], l0: c.state.l0, l1: c.state.l1, atSeq: c.state.lastSeq };
+            return yield* viewGet(this.tables, v, key);
+          }),
+        );
+        if (r._tag === "Success") return { value: r.value && r.value.value !== null ? r.value.value : null, seq: c.state.lastSeq, gen: c.state.gen };
+        if (i < 3 && r.cause.reasons.some((x) => x._tag === "Fail" && isMissing(x.error))) continue;
+        return yield* Effect.failCause(r.cause);
       }
-    }
+    });
   }
 }

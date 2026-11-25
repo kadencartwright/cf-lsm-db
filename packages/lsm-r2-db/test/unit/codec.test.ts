@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "@effect/vitest";
+import { Effect } from "effect";
 import { ByteReader, ByteWriter, CorruptionError, compareBytes, crc32, prefixEnd, utf8 } from "../../src/core/bytes.ts";
 import { decodeReceipts, decodeWal, encodeReceipts, encodeWal, payloadHash } from "../../src/core/log.ts";
 import { Bloom, compareVersion, decodeSst, SstBuilder, type SstRef } from "../../src/core/sst.ts";
-import { CountingStore, MemStore } from "../../src/core/store.ts";
+import { collect } from "../../src/core/pull.ts";
+import { countingStore, memStore } from "../../src/core/store.ts";
 import { RangeCache, TableReader } from "../../src/core/tables.ts";
 import type { Version } from "../../src/core/types.ts";
 import { rng } from "../support/model.ts";
@@ -84,55 +86,55 @@ describe("SST", () => {
     for (let i = 0; i < 20000; i++) if (bloom.mayContain(utf8(`absent-${i}`))) fp++;
     expect(fp / 20000).toBeLessThan(0.03);
   });
-  it("point reads use one tail GET + one block GET and the cache by immutable range", async () => {
-    const vs = buildVersions(9, 4000);
-    const b = new SstBuilder(512, 10);
-    for (const v of vs) b.add(v);
-    const f = b.finish();
-    const mem = new MemStore();
-    await mem.put("t.sst", f.bytes);
-    const store = new CountingStore(mem);
-    const ref: SstRef = { id: "t", key: "t.sst", bytes: f.bytes.length, tailOffset: f.tailOffset, footerCrc: f.footerCrc, count: f.meta.count, minKey: f.meta.minKey, maxKey: f.meta.maxKey, minSeq: f.meta.minSeq, maxSeq: f.meta.maxSeq };
-    const reader = new TableReader(store, new RangeCache(1 << 20));
-    const target = vs[1234]!;
-    const got = await reader.get(ref, target.key, Number.MAX_SAFE_INTEGER);
-    expect(got && compareBytes(got.key, target.key)).toBe(0);
-    expect(store.counts.rangeGet).toBeGreaterThanOrEqual(2);
-    expect(store.counts.get).toBe(0); // never a whole-object GET
-    const before = store.counts.rangeGet;
-    await reader.get(ref, target.key, Number.MAX_SAFE_INTEGER);
-    expect(store.counts.rangeGet).toBe(before); // cached
-    expect(store.counts.bytesRead).toBeLessThan(f.bytes.length / 2);
-    // MVCC: an older seq bound returns an older version (or none)
-    const versionsOfKey = vs.filter((v) => compareBytes(v.key, target.key) === 0);
-    const oldest = versionsOfKey[versionsOfKey.length - 1]!;
-    const atOld = await reader.get(ref, target.key, oldest.seq);
-    expect(atOld?.seq).toBe(oldest.seq);
-    expect(await reader.get(ref, target.key, oldest.seq - 1)).toBeUndefined();
-    // range iteration returns exactly the in-range records
-    const start = vs[1000]!.key;
-    const end = vs[2000]!.key;
-    const it: Version[] = [];
-    for await (const v of reader.iterate(ref, start, end)) it.push(v);
-    const exp = vs.filter((v) => compareBytes(v.key, start) >= 0 && compareBytes(v.key, end) < 0);
-    expect(it.length).toBe(exp.length);
-    // read-ahead streaming (compaction) returns identical records with far fewer GETs
-    const plain = new CountingStore(mem);
-    const ahead = new CountingStore(mem);
-    const a: Version[] = [];
-    const b2: Version[] = [];
-    for await (const v of new TableReader(plain, new RangeCache(0)).iterate(ref)) a.push(v);
-    for await (const v of new TableReader(ahead, new RangeCache(0)).iterate(ref, undefined, undefined, 16 * 1024)) b2.push(v);
-    expect(b2.length).toBe(vs.length);
-    expect(b2.map((v) => v.seq)).toEqual(a.map((v) => v.seq));
-    expect(ahead.counts.rangeGet * 8).toBeLessThan(plain.counts.rangeGet);
-  });
+  it.live("point reads use one tail GET + one block GET and the cache by immutable range", () =>
+    Effect.gen(function* () {
+      const vs = buildVersions(9, 4000);
+      const b = new SstBuilder(512, 10);
+      for (const v of vs) b.add(v);
+      const f = b.finish();
+      const mem = memStore();
+      yield* mem.put("t.sst", f.bytes);
+      const store = countingStore(mem);
+      const ref: SstRef = { id: "t", key: "t.sst", bytes: f.bytes.length, tailOffset: f.tailOffset, footerCrc: f.footerCrc, count: f.meta.count, minKey: f.meta.minKey, maxKey: f.meta.maxKey, minSeq: f.meta.minSeq, maxSeq: f.meta.maxSeq };
+      const reader = new TableReader(store, new RangeCache(1 << 20));
+      const target = vs[1234]!;
+      const got = yield* reader.get(ref, target.key, Number.MAX_SAFE_INTEGER);
+      expect(got && compareBytes(got.key, target.key)).toBe(0);
+      expect(store.counts.rangeGet).toBeGreaterThanOrEqual(2);
+      expect(store.counts.get).toBe(0); // never a whole-object GET
+      const before = store.counts.rangeGet;
+      yield* reader.get(ref, target.key, Number.MAX_SAFE_INTEGER);
+      expect(store.counts.rangeGet).toBe(before); // cached
+      expect(store.counts.bytesRead).toBeLessThan(f.bytes.length / 2);
+      // MVCC: an older seq bound returns an older version (or none)
+      const versionsOfKey = vs.filter((v) => compareBytes(v.key, target.key) === 0);
+      const oldest = versionsOfKey[versionsOfKey.length - 1]!;
+      const atOld = yield* reader.get(ref, target.key, oldest.seq);
+      expect(atOld?.seq).toBe(oldest.seq);
+      expect(yield* reader.get(ref, target.key, oldest.seq - 1)).toBeUndefined();
+      // range iteration returns exactly the in-range records
+      const start = vs[1000]!.key;
+      const end = vs[2000]!.key;
+      const it = (yield* collect(reader.iterate(ref, start, end))).items;
+      const exp = vs.filter((v) => compareBytes(v.key, start) >= 0 && compareBytes(v.key, end) < 0);
+      expect(it.length).toBe(exp.length);
+      // read-ahead streaming (compaction) returns identical records with far fewer GETs
+      const plain = countingStore(mem);
+      const ahead = countingStore(mem);
+      const a = (yield* collect(new TableReader(plain, new RangeCache(0)).iterate(ref))).items;
+      const b2 = (yield* collect(new TableReader(ahead, new RangeCache(0)).iterate(ref, undefined, undefined, 16 * 1024))).items;
+      expect(b2.length).toBe(vs.length);
+      expect(b2.map((v) => v.seq)).toEqual(a.map((v) => v.seq));
+      expect(ahead.counts.rangeGet * 8).toBeLessThan(plain.counts.rangeGet);
+    }),
+  );
 });
 
 describe("WAL and receipts", () => {
-  it("roundtrip and checksum", async () => {
+  it.live("roundtrip and checksum", () =>
+    Effect.gen(function* () {
     const ops = [{ kind: "put" as const, key: utf8("a"), value: utf8("1") }, { kind: "del" as const, key: utf8("b") }];
-    const h = await payloadHash(ops);
+    const h = yield* payloadHash(ops);
     const wal = encodeWal([{ seq: 5, ts: 123.5, requestId: "r1", payloadHash: h, ops }]);
     const d = decodeWal(wal);
     expect(d[0]!.seq).toBe(5);
@@ -143,6 +145,7 @@ describe("WAL and receipts", () => {
     expect(() => decodeWal(bad)).toThrow(CorruptionError);
     const rc = decodeReceipts(encodeReceipts([{ requestId: "r1", payloadHash: h, seq: 5, gen: 9, ts: 1 }]));
     expect(rc[0]).toEqual({ requestId: "r1", payloadHash: h, seq: 5, gen: 9, ts: 1 });
-    expect(await payloadHash([ops[1]!, ops[0]!])).not.toBe(h);
-  });
+    expect(yield* payloadHash([ops[1]!, ops[0]!])).not.toBe(h);
+    }),
+  );
 });

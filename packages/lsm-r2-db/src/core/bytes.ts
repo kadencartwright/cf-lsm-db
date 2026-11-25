@@ -1,4 +1,5 @@
 /** Byte utilities shared by every codec. Platform-agnostic (Node 24 + workerd). */
+import { Effect } from "effect";
 
 export const te = new TextEncoder();
 export const td = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
@@ -82,15 +83,18 @@ export function crc32(b: Uint8Array, start = 0, end = b.length): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-export async function sha256Hex(b: Uint8Array): Promise<string> {
-  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", b as Uint8Array<ArrayBuffer>)));
-}
+/** SHA-256 of `b` as hex (Web Crypto). */
+export const sha256Hex = (b: Uint8Array): Effect.Effect<string> =>
+  Effect.promise(() => crypto.subtle.digest("SHA-256", b as Uint8Array<ArrayBuffer>)).pipe(Effect.map((d) => toHex(new Uint8Array(d))));
 
+/** Cryptographically random hex id (synchronous primitive; use `newId` from Effect code). */
 export function randomId(bytes = 8): string {
   const b = new Uint8Array(bytes);
   crypto.getRandomValues(b);
   return toHex(b);
 }
+/** A fresh random hex id. */
+export const newId = (bytes = 8): Effect.Effect<string> => Effect.sync(() => randomId(bytes));
 
 // ---------- growable writer / cursor reader ----------
 export class ByteWriter {

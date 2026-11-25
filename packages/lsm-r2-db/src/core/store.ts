@@ -1,10 +1,12 @@
 /**
- * Object storage abstraction. The engine only needs this narrow surface, which
- * maps 1:1 onto the R2 Workers binding. `R2Store` is the production adapter;
- * `MemStore` exists for fast pure-Node model tests; `FaultStore` wraps any store
- * (including the real emulated R2 binding) to inject crashes, lost responses,
- * delays and pauses; `CountingStore` instruments operation counts.
+ * Object storage. The engine needs only this narrow surface, which maps 1:1 onto
+ * the R2 Workers binding. `ObjectStore` is the service; `r2Store` is the production
+ * adapter, `memStore` an in-memory store for model tests, `countingStore` counts
+ * operations (R2 pricing classes), `faultStore` injects crashes, lost responses,
+ * delays and pauses into any store (tests).
  */
+import { Clock, Context, Deferred, Effect, Layer } from "effect";
+import { CrashFault, InjectedFault, type StorageError, StoreError } from "./errors.ts";
 
 export interface ObjectInfo {
   key: string;
@@ -19,92 +21,100 @@ export interface ListPage {
   objects: ObjectInfo[];
   cursor: string | undefined;
 }
-
-export interface ObjectStore {
-  get(key: string, range?: ByteRange): Promise<Uint8Array | null>;
-  head(key: string): Promise<ObjectInfo | null>;
-  /** Unconditional put. Used only for uniquely named immutable artifacts and the advisory head hint. */
-  put(key: string, data: Uint8Array): Promise<void>;
-  /** Conditional create (If-None-Match: *). Returns false when the key already exists. */
-  putIfAbsent(key: string, data: Uint8Array): Promise<boolean>;
-  list(prefix: string, opts?: { startAfter?: string; cursor?: string; limit?: number }): Promise<ListPage>;
-  delete(keys: string[]): Promise<void>;
+export interface ListOptions {
+  startAfter?: string;
+  cursor?: string;
+  limit?: number;
 }
 
-export class R2Store implements ObjectStore {
-  constructor(private readonly bucket: R2Bucket) {}
-  async get(key: string, range?: ByteRange) {
-    const obj = await this.bucket.get(key, range ? { range } : undefined);
-    if (!obj) return null;
-    return new Uint8Array(await obj.arrayBuffer());
-  }
-  async head(key: string) {
-    const h = await this.bucket.head(key);
-    return h ? { key: h.key, size: h.size, uploaded: h.uploaded.getTime() } : null;
-  }
-  async put(key: string, data: Uint8Array) {
-    await this.bucket.put(key, data);
-  }
-  async putIfAbsent(key: string, data: Uint8Array) {
-    const r = await this.bucket.put(key, data, { onlyIf: { etagDoesNotMatch: "*" } });
-    return r !== null;
-  }
-  async list(prefix: string, opts: { startAfter?: string; cursor?: string; limit?: number } = {}) {
-    const r = await this.bucket.list({
-      prefix,
-      limit: opts.limit ?? 1000,
-      ...(opts.cursor ? { cursor: opts.cursor } : opts.startAfter ? { startAfter: opts.startAfter } : {}),
-    });
-    return {
-      objects: r.objects.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded.getTime() })),
-      cursor: r.truncated ? r.cursor : undefined,
-    };
-  }
-  async delete(keys: string[]) {
+export interface ObjectStoreShape {
+  get(key: string, range?: ByteRange): Effect.Effect<Uint8Array | null, StorageError>;
+  head(key: string): Effect.Effect<ObjectInfo | null, StorageError>;
+  /** Unconditional put. Used only for uniquely named immutable artifacts and advisory hints. */
+  put(key: string, data: Uint8Array): Effect.Effect<void, StorageError>;
+  /** Conditional create (If-None-Match: *). `false` when the key already exists. */
+  putIfAbsent(key: string, data: Uint8Array): Effect.Effect<boolean, StorageError>;
+  list(prefix: string, opts?: ListOptions): Effect.Effect<ListPage, StorageError>;
+  delete(keys: string[]): Effect.Effect<void, StorageError>;
+}
+
+/** The object store the engine runs on. */
+export class ObjectStore extends Context.Service<ObjectStore, ObjectStoreShape>()("slate/ObjectStore") {}
+
+const attempt = <A>(op: string, key: string, f: () => Promise<A>) =>
+  Effect.tryPromise({ try: f, catch: (e) => new StoreError({ op, key, message: String(e) }) });
+
+/** The R2 Workers binding as an object store. */
+export function r2Store(bucket: R2Bucket): ObjectStoreShape {
+  return {
+    get: (key, range) =>
+      attempt("get", key, async () => {
+        const obj = await bucket.get(key, range ? { range } : undefined);
+        return obj ? new Uint8Array(await obj.arrayBuffer()) : null;
+      }),
+    head: (key) =>
+      attempt("head", key, async () => {
+        const h = await bucket.head(key);
+        return h ? { key: h.key, size: h.size, uploaded: h.uploaded.getTime() } : null;
+      }),
+    put: (key, data) => attempt("put", key, () => bucket.put(key, data)).pipe(Effect.asVoid),
+    putIfAbsent: (key, data) => attempt("putIfAbsent", key, async () => (await bucket.put(key, data, { onlyIf: { etagDoesNotMatch: "*" } })) !== null),
+    list: (prefix, opts = {}) =>
+      attempt("list", prefix, async () => {
+        const r = await bucket.list({ prefix, limit: opts.limit ?? 1000, ...(opts.cursor ? { cursor: opts.cursor } : opts.startAfter ? { startAfter: opts.startAfter } : {}) });
+        return { objects: r.objects.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded.getTime() })), cursor: r.truncated ? r.cursor : undefined };
+      }),
     // R2 delete accepts up to 1000 keys per call.
-    for (let i = 0; i < keys.length; i += 1000) await this.bucket.delete(keys.slice(i, i + 1000));
-  }
+    delete: (keys) =>
+      Effect.forEach(
+        Array.from({ length: Math.ceil(keys.length / 1000) }, (_, i) => keys.slice(i * 1000, i * 1000 + 1000)),
+        (chunk) => attempt("delete", chunk[0] ?? "", () => bucket.delete(chunk)),
+        { discard: true },
+      ),
+  };
 }
+export const layerR2 = (bucket: R2Bucket) => Layer.succeed(ObjectStore, r2Store(bucket));
 
-/** In-memory store for pure-Node model tests. Semantics mirror R2 strong consistency. */
-export class MemStore implements ObjectStore {
-  readonly objects = new Map<string, { data: Uint8Array; uploaded: number }>();
-  constructor(private readonly now: () => number = () => Date.now()) {}
-  async get(key: string, range?: ByteRange) {
-    const o = this.objects.get(key);
-    if (!o) return null;
-    if (!range) return o.data.slice();
-    if ("suffix" in range) return o.data.slice(Math.max(0, o.data.length - range.suffix));
-    return o.data.slice(range.offset, range.offset + range.length);
-  }
-  async head(key: string) {
-    const o = this.objects.get(key);
-    return o ? { key, size: o.data.length, uploaded: o.uploaded } : null;
-  }
-  async put(key: string, data: Uint8Array) {
-    this.objects.set(key, { data: data.slice(), uploaded: this.now() });
-  }
-  async putIfAbsent(key: string, data: Uint8Array) {
-    if (this.objects.has(key)) return false;
-    await this.put(key, data);
-    return true;
-  }
-  async list(prefix: string, opts: { startAfter?: string; cursor?: string; limit?: number } = {}) {
-    const after = opts.cursor ?? opts.startAfter ?? "";
-    const limit = opts.limit ?? 1000;
-    const keys = [...this.objects.keys()].filter((k) => k.startsWith(prefix) && k > after).sort();
-    const page = keys.slice(0, limit);
-    return {
-      objects: page.map((k) => ({ key: k, size: this.objects.get(k)!.data.length, uploaded: this.objects.get(k)!.uploaded })),
-      cursor: keys.length > limit ? page[page.length - 1] : undefined,
-    };
-  }
-  async delete(keys: string[]) {
-    for (const k of keys) this.objects.delete(k);
-  }
+/** In-memory store (strongly consistent, like R2). Upload times come from `Clock`. */
+export interface MemStore extends ObjectStoreShape {
+  readonly objects: Map<string, { data: Uint8Array; uploaded: number }>;
 }
+/** `now` overrides upload times (tests with a semantic fake clock); default: the Effect Clock. */
+export function memStore(now?: () => number): MemStore {
+  const objects = new Map<string, { data: Uint8Array; uploaded: number }>();
+  const time = now ? Effect.sync(now) : Clock.currentTimeMillis;
+  const put = (key: string, data: Uint8Array) => time.pipe(Effect.map((t) => void objects.set(key, { data: data.slice(), uploaded: t })));
+  return {
+    objects,
+    get: (key, range) =>
+      Effect.sync(() => {
+        const o = objects.get(key);
+        if (!o) return null;
+        if (!range) return o.data.slice();
+        if ("suffix" in range) return o.data.slice(Math.max(0, o.data.length - range.suffix));
+        return o.data.slice(range.offset, range.offset + range.length);
+      }),
+    head: (key) =>
+      Effect.sync(() => {
+        const o = objects.get(key);
+        return o ? { key, size: o.data.length, uploaded: o.uploaded } : null;
+      }),
+    put,
+    putIfAbsent: (key, data) => (objects.has(key) ? Effect.succeed(false) : put(key, data).pipe(Effect.as(true))),
+    list: (prefix, opts = {}) =>
+      Effect.sync(() => {
+        const after = opts.cursor ?? opts.startAfter ?? "";
+        const limit = opts.limit ?? 1000;
+        const keys = [...objects.keys()].filter((k) => k.startsWith(prefix) && k > after).sort();
+        const page = keys.slice(0, limit);
+        return { objects: page.map((k) => ({ key: k, size: objects.get(k)!.data.length, uploaded: objects.get(k)!.uploaded })), cursor: keys.length > limit ? page[page.length - 1] : undefined };
+      }),
+    delete: (keys) => Effect.sync(() => keys.forEach((k) => objects.delete(k))),
+  };
+}
+export const layerMemory = Layer.sync(ObjectStore, () => memStore());
 
-export type StoreOp = "get" | "head" | "put" | "putIfAbsent" | "list" | "delete";
+// ---------------- counting ----------------
 
 export interface OpCounts {
   get: number;
@@ -122,89 +132,73 @@ export interface OpCounts {
   classA: number;
   classB: number;
 }
+export const emptyCounts = (): OpCounts => ({ get: 0, rangeGet: 0, head: 0, put: 0, putIfAbsent: 0, putIfAbsentConflict: 0, list: 0, delete: 0, deletedKeys: 0, bytesRead: 0, bytesWritten: 0, classA: 0, classB: 0 });
 
-export const emptyCounts = (): OpCounts => ({
-  get: 0,
-  rangeGet: 0,
-  head: 0,
-  put: 0,
-  putIfAbsent: 0,
-  putIfAbsentConflict: 0,
-  list: 0,
-  delete: 0,
-  deletedKeys: 0,
-  bytesRead: 0,
-  bytesWritten: 0,
-  classA: 0,
-  classB: 0,
-});
-
-export class CountingStore implements ObjectStore {
-  counts = emptyCounts();
-  constructor(readonly inner: ObjectStore) {}
-  reset() {
-    const c = this.counts;
-    this.counts = emptyCounts();
-    return c;
-  }
-  async get(key: string, range?: ByteRange) {
-    if (range) this.counts.rangeGet++;
-    else this.counts.get++;
-    this.counts.classB++;
-    const r = await this.inner.get(key, range);
-    if (r) this.counts.bytesRead += r.length;
-    return r;
-  }
-  async head(key: string) {
-    this.counts.head++;
-    this.counts.classB++;
-    return this.inner.head(key);
-  }
-  async put(key: string, data: Uint8Array) {
-    this.counts.put++;
-    this.counts.classA++;
-    this.counts.bytesWritten += data.length;
-    return this.inner.put(key, data);
-  }
-  async putIfAbsent(key: string, data: Uint8Array) {
-    this.counts.putIfAbsent++;
-    this.counts.classA++;
-    this.counts.bytesWritten += data.length;
-    const ok = await this.inner.putIfAbsent(key, data);
-    if (!ok) this.counts.putIfAbsentConflict++;
-    return ok;
-  }
-  async list(prefix: string, opts?: { startAfter?: string; cursor?: string; limit?: number }) {
-    this.counts.list++;
-    this.counts.classA++;
-    return this.inner.list(prefix, opts);
-  }
-  async delete(keys: string[]) {
-    this.counts.delete++;
-    this.counts.deletedKeys += keys.length;
-    return this.inner.delete(keys);
-  }
+export interface CountingStore extends ObjectStoreShape {
+  counts: OpCounts;
+  reset(): OpCounts;
+}
+export function countingStore(inner: ObjectStoreShape): CountingStore {
+  const s: CountingStore = {
+    counts: emptyCounts(),
+    reset() {
+      const c = s.counts;
+      s.counts = emptyCounts();
+      return c;
+    },
+    get: (key, range) =>
+      Effect.suspend(() => {
+        range ? s.counts.rangeGet++ : s.counts.get++;
+        s.counts.classB++;
+        return inner.get(key, range).pipe(Effect.tap((r) => Effect.sync(() => void (r && (s.counts.bytesRead += r.length)))));
+      }),
+    head: (key) =>
+      Effect.suspend(() => {
+        s.counts.head++;
+        s.counts.classB++;
+        return inner.head(key);
+      }),
+    put: (key, data) =>
+      Effect.suspend(() => {
+        s.counts.put++;
+        s.counts.classA++;
+        s.counts.bytesWritten += data.length;
+        return inner.put(key, data);
+      }),
+    putIfAbsent: (key, data) =>
+      Effect.suspend(() => {
+        s.counts.putIfAbsent++;
+        s.counts.classA++;
+        s.counts.bytesWritten += data.length;
+        return inner.putIfAbsent(key, data).pipe(Effect.tap((ok) => Effect.sync(() => void (ok || s.counts.putIfAbsentConflict++))));
+      }),
+    list: (prefix, opts) =>
+      Effect.suspend(() => {
+        s.counts.list++;
+        s.counts.classA++;
+        return inner.list(prefix, opts);
+      }),
+    delete: (keys) =>
+      Effect.suspend(() => {
+        s.counts.delete++;
+        s.counts.deletedKeys += keys.length;
+        return inner.delete(keys);
+      }),
+  };
+  return s;
 }
 
-// ---------------- fault injection ----------------
+// ---------------- fault injection (tests) ----------------
 
-export class InjectedFault extends Error {
-  override name = "InjectedFault";
-}
-/** Thrown to simulate the process dying at a precise point. The engine poisons itself. */
-export class CrashFault extends Error {
-  override name = "CrashFault";
-}
-
+export type StoreOp = "get" | "head" | "put" | "putIfAbsent" | "list" | "delete";
 export interface FaultContext {
   op: StoreOp;
   key: string;
   phase: "before" | "after";
 }
-
 /**
- * A fault rule. `before` faults happen without performing the operation;
- * `after` faults perform it and then lose the response (an ambiguous outcome).
+ * A fault rule. `before` faults happen without performing the operation; `after`
+ * faults perform it and then lose the response (an ambiguous outcome).
  */
 export interface FaultRule {
   op?: StoreOp | StoreOp[];
@@ -214,77 +208,63 @@ export interface FaultRule {
   /** How many times the rule fires (default 1). */
   times?: number;
   delayMs?: number;
-  /** For `pause`: resolves when released. */
-  gate?: Promise<void>;
+  /** For `pause`: the operation waits until this completes. */
+  gate?: Deferred.Deferred<void>;
   /** Invoked when the rule fires (e.g. to signal a test that a writer is paused). */
   onFire?: (ctx: FaultContext) => void;
 }
-
-export class FaultStore implements ObjectStore {
-  rules: FaultRule[] = [];
-  fired: FaultContext[] = [];
-  constructor(readonly inner: ObjectStore) {}
-
-  add(rule: FaultRule) {
-    this.rules.push({ times: 1, ...rule });
-    return this;
-  }
-  clear() {
-    this.rules = [];
-  }
-
-  private async hit(op: StoreOp, key: string, phase: "before" | "after") {
-    for (const r of this.rules) {
-      if (r.phase !== phase || (r.times ?? 1) <= 0) continue;
-      const ops = r.op === undefined ? undefined : Array.isArray(r.op) ? r.op : [r.op];
-      if (ops && !ops.includes(op)) continue;
-      if (r.keyIncludes !== undefined && !key.includes(r.keyIncludes)) continue;
-      r.times = (r.times ?? 1) - 1;
-      const ctx = { op, key, phase };
-      this.fired.push(ctx);
-      r.onFire?.(ctx);
-      switch (r.action) {
-        case "error":
-          throw new InjectedFault(`injected ${phase} ${op} ${key}`);
-        case "crash":
-          throw new CrashFault(`crash ${phase} ${op} ${key}`);
-        case "delay":
-          await new Promise((res) => setTimeout(res, r.delayMs ?? 10));
-          break;
-        case "pause":
-          await r.gate;
-          break;
+export interface FaultStore extends ObjectStoreShape {
+  rules: FaultRule[];
+  fired: FaultContext[];
+  add(rule: FaultRule): FaultStore;
+  clear(): void;
+}
+export function faultStore(inner: ObjectStoreShape): FaultStore {
+  const hit = (op: StoreOp, key: string, phase: "before" | "after"): Effect.Effect<void, InjectedFault | CrashFault> =>
+    Effect.gen(function* () {
+      for (const r of s.rules) {
+        if (r.phase !== phase || (r.times ?? 1) <= 0) continue;
+        const ops = r.op === undefined ? undefined : Array.isArray(r.op) ? r.op : [r.op];
+        if (ops && !ops.includes(op)) continue;
+        if (r.keyIncludes !== undefined && !key.includes(r.keyIncludes)) continue;
+        r.times = (r.times ?? 1) - 1;
+        const ctx = { op, key, phase };
+        s.fired.push(ctx);
+        r.onFire?.(ctx);
+        switch (r.action) {
+          case "error":
+            return yield* new InjectedFault({ message: `injected ${phase} ${op} ${key}` });
+          case "crash":
+            return yield* new CrashFault({ message: `crash ${phase} ${op} ${key}` });
+          case "delay":
+            yield* Effect.sleep(r.delayMs ?? 10);
+            break;
+          case "pause":
+            if (r.gate) yield* Deferred.await(r.gate);
+            break;
+        }
       }
-    }
-  }
-  private async wrap<T>(op: StoreOp, key: string, f: () => Promise<T>): Promise<T> {
-    await this.hit(op, key, "before");
-    const r = await f();
-    await this.hit(op, key, "after");
-    return r;
-  }
-  get(key: string, range?: ByteRange) {
-    return this.wrap("get", key, () => this.inner.get(key, range));
-  }
-  head(key: string) {
-    return this.wrap("head", key, () => this.inner.head(key));
-  }
-  put(key: string, data: Uint8Array) {
-    return this.wrap("put", key, () => this.inner.put(key, data));
-  }
-  putIfAbsent(key: string, data: Uint8Array) {
-    return this.wrap("putIfAbsent", key, () => this.inner.putIfAbsent(key, data));
-  }
-  list(prefix: string, opts?: { startAfter?: string; cursor?: string; limit?: number }) {
-    return this.wrap("list", prefix, () => this.inner.list(prefix, opts));
-  }
-  delete(keys: string[]) {
-    return this.wrap("delete", keys.join(","), () => this.inner.delete(keys));
-  }
+    });
+  const wrap = <A>(op: StoreOp, key: string, f: Effect.Effect<A, StorageError>) => hit(op, key, "before").pipe(Effect.andThen(f), Effect.tap(() => hit(op, key, "after")));
+  const s: FaultStore = {
+    rules: [],
+    fired: [],
+    add(rule) {
+      s.rules.push({ times: 1, ...rule });
+      return s;
+    },
+    clear() {
+      s.rules = [];
+    },
+    get: (key, range) => wrap("get", key, inner.get(key, range)),
+    head: (key) => wrap("head", key, inner.head(key)),
+    put: (key, data) => wrap("put", key, inner.put(key, data)),
+    putIfAbsent: (key, data) => wrap("putIfAbsent", key, inner.putIfAbsent(key, data)),
+    list: (prefix, opts) => wrap("list", prefix, inner.list(prefix, opts)),
+    delete: (keys) => wrap("delete", keys.join(","), inner.delete(keys)),
+  };
+  return s;
 }
 
-export function gate(): { promise: Promise<void>; release: () => void } {
-  let release!: () => void;
-  const promise = new Promise<void>((r) => (release = r));
-  return { promise, release };
-}
+/** A pause gate for `faultStore` rules. */
+export const gate = Deferred.make<void>();

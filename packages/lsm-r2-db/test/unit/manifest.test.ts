@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "@effect/vitest";
+import { Effect } from "effect";
 import { CorruptionError, sha256Hex, utf8 } from "../../src/core/bytes.ts";
 import { applyRecord, type CommitRecord, emptyState, encodeRecord, keys, loadChain } from "../../src/core/manifest.ts";
 import { retainVersions } from "../../src/core/merge.ts";
-import { MemStore } from "../../src/core/store.ts";
+import { memStore } from "../../src/core/store.ts";
 import type { Version } from "../../src/core/types.ts";
 
 const base = (over: Partial<CommitRecord>): CommitRecord => ({ v: 1, shard: 0, gen: 1, parent: "0".repeat(64), epoch: 1, owner: "a", ts: 1, ...over });
@@ -52,27 +53,31 @@ describe("commit chain fold", () => {
     s = applyRecord(s, base({ gen: 3, parent: "h2", ts: 100 }), "h3");
     expect(s.snapshots.length).toBe(0);
   });
-  it("discovery validates checkpoints and never trusts the largest filename", async () => {
-    const store = new MemStore();
-    let s = emptyState(0);
-    const recs: CommitRecord[] = [];
-    for (let g = 1; g <= 5; g++) {
-      const r = base({ gen: g, parent: s.hash, ...(g === 1 ? { claim: { previousEpoch: 0 } } : {}) });
-      const b = encodeRecord(r);
-      await store.putIfAbsent(keys.commit(0, g), b);
-      s = applyRecord(s, r, await sha256Hex(b));
-      recs.push(r);
-    }
-    // A forged checkpoint with a big number and a bogus hash must be ignored.
-    await store.put(keys.ckpt(0, 99), utf8(JSON.stringify({ v: 1, shard: 0, gen: 99, commitHash: "f".repeat(64), state: { ...s, gen: 99, hash: "f".repeat(64) } })));
-    await store.put(keys.head(0), utf8(JSON.stringify({ checkpointGen: 99 })));
-    const l = await loadChain(store, 0);
-    expect(l.state.gen).toBe(5);
-    expect(l.checkpointGen).toBe(0);
-    // A gap in the chain is corruption, not "end of history".
-    await store.put(keys.commit(0, 7), encodeRecord(base({ gen: 7, parent: s.hash })));
-    await expect(loadChain(store, 0)).rejects.toThrow(/gap/);
-  });
+  it.live("discovery validates checkpoints and never trusts the largest filename", () =>
+    Effect.gen(function* () {
+      const store = memStore();
+      let s = emptyState(0);
+      const recs: CommitRecord[] = [];
+      for (let g = 1; g <= 5; g++) {
+        const r = base({ gen: g, parent: s.hash, ...(g === 1 ? { claim: { previousEpoch: 0 } } : {}) });
+        const b = encodeRecord(r);
+        yield* store.putIfAbsent(keys.commit(0, g), b);
+        s = applyRecord(s, r, yield* sha256Hex(b));
+        recs.push(r);
+      }
+      // A forged checkpoint with a big number and a bogus hash must be ignored.
+      yield* store.put(keys.ckpt(0, 99), utf8(JSON.stringify({ v: 1, shard: 0, gen: 99, commitHash: "f".repeat(64), state: { ...s, gen: 99, hash: "f".repeat(64) } })));
+      yield* store.put(keys.head(0), utf8(JSON.stringify({ checkpointGen: 99 })));
+      const l = yield* loadChain(store, 0);
+      expect(l.state.gen).toBe(5);
+      expect(l.checkpointGen).toBe(0);
+      // A gap in the chain is corruption, not "end of history".
+      yield* store.put(keys.commit(0, 7), encodeRecord(base({ gen: 7, parent: s.hash })));
+      const e = yield* Effect.flip(loadChain(store, 0));
+      expect(e._tag).toBe("Corruption");
+      expect(e.message).toMatch(/gap/);
+    }),
+  );
 });
 
 const V = (seq: number, value: string | null): Version => ({ key: utf8("k"), seq, value: value === null ? null : utf8(value) });

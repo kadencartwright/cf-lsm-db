@@ -5,9 +5,12 @@
  * chain is self-validating. `ShardState` (the "manifest") is a pure fold of
  * the chain; checkpoints are cached folds validated against the chain.
  */
+import { Effect } from "effect";
 import { CorruptionError, fromUtf8, sha256Hex, utf8 } from "./bytes.ts";
+import type { Corruption, StorageError } from "./errors.ts";
 import type { SstRef } from "./sst.ts";
-import type { ObjectStore } from "./store.ts";
+import type { ObjectStoreShape } from "./store.ts";
+import { decode } from "./tables.ts";
 
 export const GENESIS_HASH = "0".repeat(64);
 
@@ -326,47 +329,51 @@ export interface ChainLoad {
   floor: number;
 }
 
-/** Fetch and verify commit `gen`; returns null when the slot is empty. */
-export async function readCommit(store: ObjectStore, shard: number, gen: number) {
-  const b = await store.get(keys.commit(shard, gen));
-  if (!b) return null;
-  const hash = await sha256Hex(b);
-  return { record: decodeRecord(b), hash, bytes: b };
-}
+type LoadError = StorageError | Corruption;
+
+/** Fetch and verify commit `gen`; null when the slot is empty. */
+export const readCommit = (store: ObjectStoreShape, shard: number, gen: number): Effect.Effect<{ record: CommitRecord; hash: string; bytes: Uint8Array } | null, LoadError> =>
+  Effect.gen(function* () {
+    const b = yield* store.get(keys.commit(shard, gen));
+    if (!b) return null;
+    const hash = yield* sha256Hex(b);
+    const record = yield* decode(() => decodeRecord(b));
+    return { record, hash, bytes: b };
+  });
 
 /** Load and validate a checkpoint against the canonical chain slot it claims to summarize. */
-async function loadCheckpoint(store: ObjectStore, shard: number, gen: number): Promise<ShardState | null> {
-  const b = await store.get(keys.ckpt(shard, gen));
-  if (!b) return null;
-  let c: Checkpoint;
-  try {
-    c = JSON.parse(fromUtf8(b)) as Checkpoint;
-  } catch {
-    return null;
-  }
-  if (c.v !== 1 || c.shard !== shard || c.gen !== gen || c.state.gen !== gen || c.state.hash !== c.commitHash) return null;
-  const commit = await readCommit(store, shard, gen);
-  if (!commit || commit.hash !== c.commitHash) return null;
-  return normalizeState(c.state);
-}
+const loadCheckpoint = (store: ObjectStoreShape, shard: number, gen: number): Effect.Effect<ShardState | null, LoadError> =>
+  Effect.gen(function* () {
+    const b = yield* store.get(keys.ckpt(shard, gen));
+    if (!b) return null;
+    let c: Checkpoint;
+    try {
+      c = JSON.parse(fromUtf8(b)) as Checkpoint;
+    } catch {
+      return null;
+    }
+    if (c.v !== 1 || c.shard !== shard || c.gen !== gen || c.state.gen !== gen || c.state.hash !== c.commitHash) return null;
+    const commit = yield* readCommit(store, shard, gen);
+    if (!commit || commit.hash !== c.commitHash) return null;
+    return normalizeState(c.state);
+  });
 
-/** Current history floor: the largest create-if-absent floor marker (0 = none). One LIST. */
-export async function readFloor(store: ObjectStore, shard: number): Promise<number> {
-  let floor = 0;
-  let cursor: string | undefined;
-  do {
-    const page = await store.list(keys.floorPrefix(shard), { cursor });
-    for (const o of page.objects) floor = Math.max(floor, genFromKey(o.key));
-    cursor = page.cursor;
-  } while (cursor);
-  return floor;
-}
+/** Current history floor: the largest create-if-absent floor marker (0 = none). */
+export const readFloor = (store: ObjectStoreShape, shard: number): Effect.Effect<number, StorageError> =>
+  Effect.gen(function* () {
+    let floor = 0;
+    let cursor: string | undefined;
+    do {
+      const page = yield* store.list(keys.floorPrefix(shard), { cursor });
+      for (const o of page.objects) floor = Math.max(floor, genFromKey(o.key));
+      cursor = page.cursor;
+    } while (cursor);
+    return floor;
+  });
 
 /** True when some floor marker is above `gen`: a commit slot at `gen` is then reclaimed history, never live. */
-export async function floorAbove(store: ObjectStore, shard: number, gen: number): Promise<boolean> {
-  const page = await store.list(keys.floorPrefix(shard), { startAfter: keys.floor(shard, gen), limit: 1 });
-  return page.objects.length > 0;
-}
+export const floorAbove = (store: ObjectStoreShape, shard: number, gen: number): Effect.Effect<boolean, StorageError> =>
+  store.list(keys.floorPrefix(shard), { startAfter: keys.floor(shard, gen), limit: 1 }).pipe(Effect.map((p) => p.objects.length > 0));
 
 /**
  * Discover head and fold the chain. Checkpoint hints (from DO SQLite, the R2
@@ -374,73 +381,80 @@ export async function floorAbove(store: ObjectStore, shard: number, gen: number)
  * checkpoint is validated against its numbered commit slot, and every
  * subsequent record must link by parent hash with no gaps.
  */
-export async function loadChain(store: ObjectStore, shard: number, hints: number[] = []): Promise<ChainLoad> {
-  let state: ShardState | null = null;
-  let checkpointGen = 0;
-  const tried = new Set<number>();
-  // History below the floor may be partially reclaimed (or hold a stale publisher's
-  // garbage slot), so only checkpoints at or above it are acceptable starting points.
-  const floor = await readFloor(store, shard);
-  const tryGen = async (g: number) => {
-    if (g <= 0 || g < floor || tried.has(g)) return false;
-    tried.add(g);
-    const s = await loadCheckpoint(store, shard, g);
-    if (s) {
-      state = s;
-      checkpointGen = g;
-      return true;
+export const loadChain = (store: ObjectStoreShape, shard: number, hints: number[] = []): Effect.Effect<ChainLoad, LoadError> =>
+  Effect.gen(function* () {
+    let state: ShardState | null = null;
+    let checkpointGen = 0;
+    const tried = new Set<number>();
+    // History below the floor may be partially reclaimed (or hold a stale publisher's
+    // garbage slot), so only checkpoints at or above it are acceptable starting points.
+    const floor = yield* readFloor(store, shard);
+    const tryGen = (g: number) =>
+      Effect.gen(function* () {
+        if (g <= 0 || g < floor || tried.has(g)) return false;
+        tried.add(g);
+        const st = yield* loadCheckpoint(store, shard, g);
+        if (!st) return false;
+        state = st;
+        checkpointGen = g;
+        return true;
+      });
+    for (const g of [...hints].sort((a, b) => b - a)) if (yield* tryGen(g)) break;
+    if (!state) {
+      const head = yield* store.get(keys.head(shard)).pipe(Effect.orElseSucceed(() => null));
+      if (head) {
+        const g = (() => {
+          try {
+            return Number(JSON.parse(fromUtf8(head)).checkpointGen);
+          } catch {
+            return 0; // advisory only
+          }
+        })();
+        yield* tryGen(g);
+      }
     }
-    return false;
-  };
-  for (const g of [...hints].sort((a, b) => b - a)) if (await tryGen(g)) break;
-  if (!state) {
-    try {
-      const head = await store.get(keys.head(shard));
-      if (head) await tryGen(Number(JSON.parse(fromUtf8(head)).checkpointGen));
-    } catch {
-      /* advisory only */
+    if (!state) {
+      const gens: number[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = yield* store.list(keys.ckptPrefix(shard), { cursor });
+        for (const o of page.objects) gens.push(genFromKey(o.key));
+        cursor = page.cursor;
+      } while (cursor);
+      gens.sort((a, b) => b - a);
+      for (const g of gens) if (yield* tryGen(g)) break;
     }
-  }
-  if (!state) {
-    const gens: number[] = [];
+    if (!state && floor > 0) yield* decode(() => fail(`shard ${shard}: no valid checkpoint at or above history floor ${floor}`));
+    let s: ShardState = state ?? emptyState(shard);
+    let replayed = 0;
+    // Enumerate the tail by listing (strongly consistent in R2), then verify each link.
     let cursor: string | undefined;
+    let startAfter = s.gen > 0 ? keys.commit(shard, s.gen) : undefined;
     do {
-      const page = await store.list(keys.ckptPrefix(shard), { cursor });
-      for (const o of page.objects) gens.push(genFromKey(o.key));
+      const page = yield* store.list(keys.commitPrefix(shard), cursor ? { cursor } : { startAfter });
+      for (const o of page.objects) {
+        const gen = genFromKey(o.key);
+        if (gen <= s.gen) continue;
+        if (gen !== s.gen + 1) yield* decode(() => fail(`gap before gen ${gen}`));
+        const c = yield* readCommit(store, shard, gen);
+        if (!c) return yield* decode(() => fail(`listed commit ${gen} vanished`));
+        const prev = s;
+        s = yield* decode(() => applyRecord(prev, c.record, c.hash));
+        replayed++;
+      }
       cursor = page.cursor;
+      startAfter = undefined;
     } while (cursor);
-    gens.sort((a, b) => b - a);
-    for (const g of gens) if (await tryGen(g)) break;
-  }
-  if (!state && floor > 0) throw new CorruptionError(`shard ${shard}: no valid checkpoint at or above history floor ${floor}`);
-  let s: ShardState = state ?? emptyState(shard);
-  let replayed = 0;
-  // Enumerate the tail by listing (strongly consistent in R2), then verify each link.
-  let cursor: string | undefined;
-  let startAfter = s.gen > 0 ? keys.commit(shard, s.gen) : undefined;
-  do {
-    const page = await store.list(keys.commitPrefix(shard), cursor ? { cursor } : { startAfter });
-    for (const o of page.objects) {
-      const gen = genFromKey(o.key);
-      if (gen <= s.gen) continue;
-      if (gen !== s.gen + 1) fail(`gap before gen ${gen}`);
-      const c = await readCommit(store, shard, gen);
-      if (!c) fail(`listed commit ${gen} vanished`);
-      s = applyRecord(s, c.record, c.hash);
+    // A record created after the listing snapshot is picked up by probing the next slot.
+    for (;;) {
+      const c = yield* readCommit(store, shard, s.gen + 1);
+      if (!c) break;
+      const prev = s;
+      s = yield* decode(() => applyRecord(prev, c.record, c.hash));
       replayed++;
     }
-    cursor = page.cursor;
-    startAfter = undefined;
-  } while (cursor);
-  // A record created after the listing snapshot is picked up by probing the next slot.
-  for (;;) {
-    const c = await readCommit(store, shard, s.gen + 1);
-    if (!c) break;
-    s = applyRecord(s, c.record, c.hash);
-    replayed++;
-  }
-  return { state: s, checkpointGen, replayed, floor };
-}
+    return { state: s, checkpointGen, replayed, floor };
+  });
 
 /** Objects referenced by the live state (never deletable). */
 export function liveKeys(s: ShardState): Set<string> {

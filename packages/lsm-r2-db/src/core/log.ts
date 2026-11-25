@@ -1,4 +1,5 @@
 /** WAL objects, receipt segments and the canonical op encoding used for payload hashes. */
+import { Effect } from "effect";
 import { ByteReader, ByteWriter, CorruptionError, crc32, fromHex, fromUtf8, sha256Hex, toHex, utf8 } from "./bytes.ts";
 import type { Op } from "./types.ts";
 
@@ -35,11 +36,12 @@ function readOps(r: ByteReader): Op[] {
 }
 
 /** Canonical payload hash: identifies "the same request contents" for idempotency checks. */
-export async function payloadHash(ops: readonly Op[]): Promise<string> {
-  const w = new ByteWriter(256);
-  writeOps(w, ops);
-  return sha256Hex(w.peek());
-}
+export const payloadHash = (ops: readonly Op[]): Effect.Effect<string> =>
+  Effect.suspend(() => {
+    const w = new ByteWriter(256);
+    writeOps(w, ops);
+    return sha256Hex(w.peek());
+  });
 
 export function opBytes(ops: readonly Op[]): number {
   let n = 0;
