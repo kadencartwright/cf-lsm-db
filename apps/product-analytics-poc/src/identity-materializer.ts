@@ -19,38 +19,34 @@
  *    never event data.
  */
 import { DurableObject } from "cloudflare:workers";
-import { utf8 } from "@slate/lsm-r2-db";
-import { shardStub, unwrapRpc } from "@slate/lsm-r2-db/cloudflare";
-import { applyFacts, type FactVersion, IDENTITY_CURSOR, type IdentityStore, parseFact } from "./identity.ts";
-import type { ShardStatus } from "./coordinator.ts";
+import { fromUtf8, utf8 } from "@slate/lsm-r2-db";
+import { shardClient } from "@slate/lsm-r2-db/cloudflare";
+import { Effect } from "effect";
+import { backoffMs, describeCause, doStorage, singleFlight } from "./durable.ts";
+import { applyFacts, type FactVersion, IDENTITY_CURSOR, IdentityError, type IdentityStore, parseFact } from "./identity.ts";
 import type { AnalyticsEnv } from "./worker.ts";
-
-const te = new TextEncoder();
-const td = new TextDecoder();
 
 /** IdentityStore over a shard owner's get/scan RPCs (latest committed values). */
 export function shardIdentityStore(env: AnalyticsEnv, shard: number): IdentityStore {
-  const owner = shardStub(env, shard);
+  const owner = shardClient(env, shard);
   return {
-    get: async (k) => {
-      const r = (await unwrapRpc(owner.get(shard, te.encode(k)))) as { value: Uint8Array | null };
-      return r.value === null ? null : td.decode(r.value);
-    },
-    scan: async (prefix) => {
-      const p = te.encode(prefix);
-      const end = p.slice();
-      end[end.length - 1]!++;
-      const out: { key: string; value: string }[] = [];
-      let start = p;
-      for (;;) {
-        const page = (await unwrapRpc(owner.scan(shard, { start, end, limit: 1000 }))) as { items: { key: Uint8Array; value: Uint8Array }[]; more: boolean };
-        for (const it of page.items) out.push({ key: td.decode(it.key), value: td.decode(it.value) });
-        if (!page.more || !page.items.length) return out;
-        const last = page.items[page.items.length - 1]!.key;
-        start = new Uint8Array(last.length + 1);
-        start.set(last);
-      }
-    },
+    get: (k) => owner.get(utf8(k)).pipe(Effect.map((r) => (r.value === null ? null : fromUtf8(r.value)))),
+    scan: (prefix) =>
+      Effect.gen(function* () {
+        const p = utf8(prefix);
+        const end = p.slice();
+        end[end.length - 1]!++;
+        const out: { key: string; value: string }[] = [];
+        let start = p;
+        for (;;) {
+          const page = yield* owner.scan({ start, end, limit: 1000 });
+          for (const it of page.items) out.push({ key: fromUtf8(it.key), value: fromUtf8(it.value) });
+          if (!page.more || !page.items.length) return out;
+          const last = page.items[page.items.length - 1]!.key;
+          start = new Uint8Array(last.length + 1);
+          start.set(last);
+        }
+      }),
   };
 }
 
@@ -68,86 +64,108 @@ interface Book {
 
 export class IdentityMaterializer extends DurableObject<AnalyticsEnv> {
   private book: Book | null = null;
-  private running: Promise<boolean | "error"> | null = null;
+  private readonly storage = doStorage(this.ctx);
+  private readonly flight = singleFlight<boolean | "error">();
 
-  private async load(shard?: number) {
-    this.book ??= (await this.ctx.storage.get<Book>("book")) ?? { shard: shard ?? -1, pokedAt: 0, steps: 0, facts: 0, applied: 0, parked: 0, recomputed: 0, attempts: 0, lastError: null };
-    if (shard !== undefined) this.book.shard = shard;
-    return this.book;
+  private load(shard?: number) {
+    return Effect.gen({ self: this }, function* () {
+      this.book ??= (yield* this.storage.get<Book>("book")) ?? { shard: shard ?? -1, pokedAt: 0, steps: 0, facts: 0, applied: 0, parked: 0, recomputed: 0, attempts: 0, lastError: null };
+      if (shard !== undefined) this.book.shard = shard;
+      return this.book;
+    });
   }
   private save() {
-    return this.ctx.storage.put("book", this.book);
+    return Effect.suspend(() => this.storage.put("book", this.book));
   }
 
-  async poke(shard: number) {
-    const b = await this.load(shard);
-    b.pokedAt = Date.now();
-    await this.save();
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 20);
-    return true;
+  poke(shard: number) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load(shard);
+        b.pokedAt = Date.now();
+        yield* this.save();
+        if ((yield* this.storage.getAlarm) === null) yield* this.storage.setAlarm(Date.now() + 20);
+        return true;
+      }),
+    );
   }
 
-  override async alarm() {
-    const b = await this.load();
-    if (b.shard < 0) return;
-    const more = await this.step(true);
-    if (more === "error") await this.ctx.storage.setAlarm(Date.now() + Math.min(60_000, 250 * 2 ** Math.min(b.attempts, 8)) * (0.75 + Math.random() / 2));
-    else if (more) await this.ctx.storage.setAlarm(Date.now() + 5);
-    else if (Date.now() - b.pokedAt < 60_000) await this.ctx.storage.setAlarm(Date.now() + Number(this.env.IDENTITY_IDLE_MS ?? 1000));
+  override alarm() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load();
+        if (b.shard < 0) return;
+        const more = yield* this.step(true);
+        if (more === "error") yield* this.storage.setAlarm(Date.now() + backoffMs(b.attempts));
+        else if (more) yield* this.storage.setAlarm(Date.now() + 5);
+        else if (Date.now() - b.pokedAt < 60_000) yield* this.storage.setAlarm(Date.now() + Number(this.env.IDENTITY_IDLE_MS ?? 1000));
+      }),
+    );
   }
 
-  step(flushIfPoked = false): Promise<boolean | "error"> {
-    this.running ??= this.doStep(flushIfPoked).finally(() => (this.running = null));
-    return this.running;
+  private step(flushIfPoked = false) {
+    return this.flight(this.doStep(flushIfPoked));
   }
 
-  private async doStep(flushIfPoked: boolean): Promise<boolean | "error"> {
-    const b = await this.load();
-    const shard = b.shard;
-    const owner = shardStub(this.env, shard);
-    try {
+  /** One bounded step; failures are recorded (lastError, attempts) and reported as "error". */
+  private doStep(flushIfPoked: boolean): Effect.Effect<boolean | "error"> {
+    return Effect.gen({ self: this }, function* () {
+      const b = yield* this.load();
+      const r = yield* Effect.result(this.apply(b, flushIfPoked));
+      if (r._tag === "Failure") {
+        b.attempts++;
+        b.lastError = describeCause(r.failure);
+      }
+      yield* this.save();
+      return r._tag === "Success" ? r.success : "error";
+    });
+  }
+
+  private apply(b: Book, flushIfPoked: boolean) {
+    return Effect.gen({ self: this }, function* () {
+      const shard = b.shard;
+      const owner = shardClient(this.env, shard);
       // pinsChanges: false — identity facts are append-only, so nothing unread can be compacted away,
       // and a lagging identity cursor must not hold back other consumers or retention.
-      await unwrapRpc(owner.registerCursor(shard, IDENTITY_CURSOR, { from: 0, pinsChanges: false }));
-      let plan = (await unwrapRpc(owner.consumerPlan(shard, IDENTITY_CURSOR, 2000))) as { from: number; upTo: number; tables: never[] } | null;
+      yield* owner.registerCursor(IDENTITY_CURSOR, { from: 0, pinsChanges: false });
+      let plan = yield* owner.consumerPlan(IDENTITY_CURSOR, 2000);
       if (!plan && flushIfPoked && Date.now() - b.pokedAt < 60_000) {
-        const st = (await unwrapRpc(owner.status(shard))) as ShardStatus;
+        const st = yield* owner.status();
         if (st.lastSeq > st.flushedSeq) {
-          await unwrapRpc(owner.flush(shard));
-          plan = (await unwrapRpc(owner.consumerPlan(shard, IDENTITY_CURSOR, 2000))) as typeof plan;
+          yield* owner.flush();
+          plan = yield* owner.consumerPlan(IDENTITY_CURSOR, 2000);
         }
       }
       if (!plan) {
         b.attempts = 0;
-        await this.save();
         return false;
       }
       // Every version of every pid: key in the range (prefix-filtered; key order, re-sorted by seq in applyFacts).
       const facts: FactVersion[] = [];
       let after: Uint8Array | undefined;
       for (;;) {
-        const page = (await unwrapRpc(owner.changes(shard, { from: plan.from, to: plan.upTo, prefix: utf8("pid:"), after, limit: 5000 }))) as { items: { key: Uint8Array; value: Uint8Array | null; seq: number }[]; more: boolean };
+        const page = yield* owner.changes({ from: plan.from, to: plan.upTo, prefix: utf8("pid:"), ...(after ? { after } : {}), limit: 5000 });
         // `after` resumes past a whole key: a key whose versions straddle the page end is re-read next page.
         let items = page.items;
         if (page.more && items.length) {
-          const last = td.decode(items[items.length - 1]!.key);
-          const kept = items.filter((v) => td.decode(v.key) !== last);
-          if (!kept.length) throw new Error(`more than 5000 versions of ${JSON.stringify(last)} in one range`);
+          const last = fromUtf8(items[items.length - 1]!.key);
+          const kept = items.filter((v) => fromUtf8(v.key) !== last);
+          if (!kept.length) return yield* new IdentityError({ status: 500, message: `more than 5000 versions of ${JSON.stringify(last)} in one range` });
           items = kept;
         }
         for (const v of items) {
-          const key = td.decode(v.key);
-          if (parseFact(key)) facts.push({ key, value: v.value === null ? null : td.decode(v.value), seq: v.seq });
+          const key = fromUtf8(v.key);
+          if (parseFact(key)) facts.push({ key, value: v.value === null ? null : fromUtf8(v.value), seq: v.seq });
         }
         if (!page.more || !items.length) break;
         after = items[items.length - 1]!.key;
       }
-      const r = await applyFacts(shardIdentityStore(this.env, shard), facts, { maxGroup: Number(this.env.IDENTITY_MAX_GROUP ?? 1000) });
+      const r = yield* applyFacts(shardIdentityStore(this.env, shard), facts, { maxGroup: Number(this.env.IDENTITY_MAX_GROUP ?? 1000) });
       if (r.writes.size) {
-        const ops = [...r.writes].map(([k, v]) => (v === null ? { kind: "del" as const, key: te.encode(k) } : { kind: "put" as const, key: te.encode(k), value: te.encode(v) }));
-        await unwrapRpc(owner.write(shard, ops, `identity:${shard}:${plan.from}-${plan.upTo}`));
+        const ops = [...r.writes].map(([k, v]) => (v === null ? { kind: "del" as const, key: utf8(k) } : { kind: "put" as const, key: utf8(k), value: utf8(v) }));
+        yield* owner.write(ops, `identity:${shard}:${plan.from}-${plan.upTo}`);
       }
-      await unwrapRpc(owner.advanceCursor(shard, IDENTITY_CURSOR, plan.from, plan.upTo, `identity:${facts.length}`));
+      yield* owner.advanceCursor(IDENTITY_CURSOR, plan.from, plan.upTo, `identity:${facts.length}`);
       b.steps++;
       b.facts += facts.length;
       b.applied += r.applied;
@@ -155,30 +173,32 @@ export class IdentityMaterializer extends DurableObject<AnalyticsEnv> {
       b.recomputed += r.recomputed;
       b.attempts = 0;
       b.lastError = null;
-      await this.save();
       return true;
-    } catch (x) {
-      b.attempts++;
-      b.lastError = String((x as Error)?.stack ?? x).slice(0, 2000);
-      await this.save();
-      return "error";
-    }
+    });
   }
 
   /** Apply everything committed so far (flushing first); admin/test use. */
-  async drain(shard: number, maxSteps = 100) {
-    await this.load(shard);
-    this.book!.pokedAt = Date.now();
-    for (let i = 0; i < maxSteps; i++) {
-      const r = await this.step(true);
-      if (r === "error") return { steps: i, error: this.book!.lastError };
-      if (!r) return { steps: i, error: null };
-    }
-    return { steps: maxSteps, error: null };
+  drain(shard: number, maxSteps = 100) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load(shard);
+        b.pokedAt = Date.now();
+        for (let i = 0; i < maxSteps; i++) {
+          const r = yield* this.step(true);
+          if (r === "error") return { steps: i, error: b.lastError };
+          if (!r) return { steps: i, error: null };
+        }
+        return { steps: maxSteps, error: null };
+      }),
+    );
   }
 
-  async status() {
-    const b = await this.load();
-    return { ...b, alarmAt: await this.ctx.storage.getAlarm() };
+  status() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load();
+        return { ...b, alarmAt: yield* this.storage.getAlarm };
+      }),
+    );
   }
 }

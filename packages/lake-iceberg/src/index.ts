@@ -11,3 +11,4 @@ export { readAvroFile, writeAvroFile } from "./avro.ts";
 export { exportOnce, shardWatermark, type CursorPort, type ExportOptions, type ExportResult } from "./export.ts";
 export { ComputeError, LakeComputeClient, type ComputeDataFile, type LakeCompute, type QueryResponse, type QuerySource, type RewriteRequest } from "./compute.ts";
 export { compactTable, planCompaction, type CompactionOptions, type CompactionRun } from "./compaction.ts";
+export { AvroError, CatalogClientError, LakeError, type LakeIoError, ParquetError } from "./errors.ts";

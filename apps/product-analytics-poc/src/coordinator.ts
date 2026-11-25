@@ -14,24 +14,28 @@
  *  - Failures back off exponentially with jitter; status reports the last error.
  */
 import { DurableObject } from "cloudflare:workers";
-import { IcebergAppender, RestCatalogClient } from "@slate/lake-iceberg";
-import { routeCatalog } from "@slate/lake-iceberg/catalog/worker";
 import { WasmParquet, wasmWriter } from "@slate/lake-iceberg/parquet-wasm";
 // Workers cannot compile wasm from bytes at runtime: the bundler imports it as a compiled module.
 import parquetWasm from "@slate/lake-iceberg/parquet.wasm";
-import { R2Store, utf8 } from "@slate/lsm-r2-db";
-import { shardStub, unwrapRpc } from "@slate/lsm-r2-db/cloudflare";
+import { utf8 } from "@slate/lsm-r2-db";
+import { shardClient } from "@slate/lsm-r2-db/cloudflare";
+import { Effect, Schema } from "effect";
+import { backoffMs, describeCause, doStorage, singleFlight } from "./durable.ts";
 import { defaultTuning, ensureEventsTable, exportEvents, type ExportTuning } from "./exporter.ts";
-import { EVENT_PREFIX, EXPORT_CURSOR, NAMESPACE, TABLE } from "./schema.ts";
+import { lakeHandles } from "./lake-env.ts";
+import { EVENT_PREFIX, EXPORT_CURSOR } from "./schema.ts";
 import type { AnalyticsEnv } from "./worker.ts";
 
-let wasm: Promise<WasmParquet> | null = null;
-export interface ShardStatus {
-  lastSeq: number;
-  flushedSeq: number;
-  cursors: Record<string, { seq: number }>;
-  policies: unknown[];
-}
+/** A test-injected failure (TEST_HOOKS=1 only). */
+class InjectedCrash extends Schema.TaggedError<InjectedCrash>()("InjectedCrash", { message: Schema.String }) {}
+
+/** One wasm Parquet instance per isolate; a trapped instance is replaced, never reused. */
+let wasm: WasmParquet | null = null;
+const parquetWriter = Effect.gen(function* () {
+  if (wasm?.poisoned) wasm = null;
+  wasm ??= yield* WasmParquet.load(parquetWasm as WebAssembly.Module);
+  return wasmWriter(wasm, "zstd3");
+});
 
 interface Book {
   shard: number;
@@ -45,15 +49,18 @@ interface Book {
 
 export class ExportCoordinator extends DurableObject<AnalyticsEnv> {
   private book: Book | null = null;
-  private running: Promise<unknown> | null = null;
+  private readonly storage = doStorage(this.ctx);
+  private readonly flight = singleFlight<boolean | "error">();
 
-  private async load(shard?: number): Promise<Book> {
-    this.book ??= (await this.ctx.storage.get<Book>("book")) ?? { shard: shard ?? -1, attempts: 0, lastError: null, lastOk: null, pokedAt: 0, steps: 0, exportedRows: 0 };
-    if (shard !== undefined) this.book.shard = shard;
-    return this.book;
+  private load(shard?: number) {
+    return Effect.gen({ self: this }, function* () {
+      this.book ??= (yield* this.storage.get<Book>("book")) ?? { shard: shard ?? -1, attempts: 0, lastError: null, lastOk: null, pokedAt: 0, steps: 0, exportedRows: 0 };
+      if (shard !== undefined) this.book.shard = shard;
+      return this.book;
+    });
   }
   private save() {
-    return this.ctx.storage.put("book", this.book);
+    return Effect.suspend(() => this.storage.put("book", this.book));
   }
   private tuning(): ExportTuning {
     return { ...defaultTuning, ...(this.env.EXPORT_TUNING ? JSON.parse(this.env.EXPORT_TUNING) : {}) };
@@ -63,71 +70,75 @@ export class ExportCoordinator extends DurableObject<AnalyticsEnv> {
   }
 
   /** Ingestion signal: make sure an alarm is pending. */
-  async poke(shard: number) {
-    const b = await this.load(shard);
-    b.pokedAt = Date.now();
-    await this.save();
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 50);
-    return true;
+  poke(shard: number) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load(shard);
+        b.pokedAt = Date.now();
+        yield* this.save();
+        if ((yield* this.storage.getAlarm) === null) yield* this.storage.setAlarm(Date.now() + 50);
+        return true;
+      }),
+    );
   }
 
-  override async alarm() {
-    const b = await this.load();
-    if (b.shard < 0) return;
-    const more = await this.step();
-    if (more === "error") {
-      const backoff = Math.min(60_000, 250 * 2 ** Math.min(b.attempts, 8)) * (0.75 + Math.random() / 2);
-      await this.ctx.storage.setAlarm(Date.now() + backoff);
-    } else if (more) await this.ctx.storage.setAlarm(Date.now() + 10);
-    else if (Date.now() - b.pokedAt < 10 * 60_000) await this.ctx.storage.setAlarm(Date.now() + this.idleMs());
+  override alarm() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load();
+        if (b.shard < 0) return;
+        const more = yield* this.step();
+        if (more === "error") yield* this.storage.setAlarm(Date.now() + backoffMs(b.attempts));
+        else if (more) yield* this.storage.setAlarm(Date.now() + 10);
+        else if (Date.now() - b.pokedAt < 10 * 60_000) yield* this.storage.setAlarm(Date.now() + this.idleMs());
+      }),
+    );
   }
 
-  /** One bounded export step. Returns true if more work is immediately available. */
-  async step(): Promise<boolean | "error"> {
-    if (this.running) return (await this.running.catch(() => "error")) as boolean | "error";
-    const p = this.doStep();
-    this.running = p;
-    try {
-      return await p;
-    } finally {
-      this.running = null;
-    }
+  /** One bounded export step (single flight). True if more work is immediately available. */
+  private step() {
+    return this.flight(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load();
+        const r = yield* Effect.result(this.exportStep(b));
+        if (r._tag === "Failure") {
+          b.attempts++;
+          b.lastError = describeCause(r.failure);
+        }
+        yield* this.save();
+        return r._tag === "Success" ? r.success : "error";
+      }),
+    );
   }
 
-  private async doStep(): Promise<boolean | "error"> {
-    const b = await this.load();
-    const env = this.env;
-    const shard = b.shard;
-    const owner = shardStub(env, shard);
-    try {
-      const wh = (env.CATALOG_WAREHOUSE ?? "s3://warehouse").replace(/\/$/, "");
-      const store = new R2Store(env.SLATE_BUCKET);
-      const cat = new RestCatalogClient("http://catalog/iceberg", env.EXPORTER_CLIENT_ID ? { clientId: env.EXPORTER_CLIENT_ID, clientSecret: env.EXPORTER_CLIENT_SECRET ?? "" } : undefined, ((url: string, init?: RequestInit) => routeCatalog(new Request(url, init), env)) as typeof fetch);
-      await ensureEventsTable(cat);
-      await unwrapRpc(owner.registerCursor(shard, EXPORT_CURSOR, { from: 0 }));
-      if (env.ANALYTICS_TAIL_EVICTION === "1") await unwrapRpc(owner.setRetentionPolicy(shard, { id: "events-tail", prefix: utf8(EVENT_PREFIX), cursor: EXPORT_CURSOR }));
-      if (wasm && (await wasm.catch(() => null))?.poisoned !== null) wasm = null; // never reuse a trapped instance
-      wasm ??= WasmParquet.load(parquetWasm as WebAssembly.Module);
-      const appender = new IcebergAppender(store, (u) => u.slice(wh.length + 1), cat, NAMESPACE, TABLE);
+  private exportStep(b: Book) {
+    return Effect.gen({ self: this }, function* () {
+      const env = this.env;
+      const shard = b.shard;
+      const owner = shardClient(env, shard);
+      const { store, catalog, appender } = yield* lakeHandles(env);
+      yield* ensureEventsTable(catalog);
+      yield* owner.registerCursor(EXPORT_CURSOR, { from: 0 });
+      if (env.ANALYTICS_TAIL_EVICTION === "1") yield* owner.setRetentionPolicy({ id: "events-tail", prefix: utf8(EVENT_PREFIX), cursor: EXPORT_CURSOR });
+      const writer = yield* parquetWriter;
       const port = {
         shard,
         name: EXPORT_CURSOR,
-        plan: (maxSeqs: number) => unwrapRpc(owner.consumerPlan(shard, EXPORT_CURSOR, maxSeqs)),
-        advance: (from: number, upTo: number, ref: string) => unwrapRpc(owner.advanceCursor(shard, EXPORT_CURSOR, from, upTo, ref)),
-        cursor: async () => ((await unwrapRpc(owner.status(shard))) as ShardStatus).cursors[EXPORT_CURSOR]?.seq ?? 0,
+        plan: (maxSeqs: number) => owner.consumerPlan(EXPORT_CURSOR, maxSeqs),
+        advance: (from: number, upTo: number, ref: string) => owner.advanceCursor(EXPORT_CURSOR, from, upTo, ref),
+        cursor: () => owner.status().pipe(Effect.map((st) => st.cursors[EXPORT_CURSOR]?.seq ?? 0)),
       };
-      if ((await this.ctx.storage.get("fault")) === "before-advance") {
+      if ((yield* this.storage.get("fault")) === "before-advance") {
         // Fires on the next step that actually commits (a step with nothing to export keeps it armed).
-        const f = await exportEvents(port, store, appender, { writer: wasmWriter(await wasm, "zstd3"), tuning: this.tuning(), skipAdvance: true });
+        const f = yield* exportEvents(port, store, appender, { writer, tuning: this.tuning(), skipAdvance: true });
         if (f?.append?.status === "committed") {
-          await this.ctx.storage.delete("fault");
-          throw new Error("injected crash after catalog commit, before cursor advance");
+          yield* this.storage.delete("fault");
+          return yield* new InjectedCrash({ message: "injected crash after catalog commit, before cursor advance" });
         }
-        if (f) throw new Error("fault step reconciled instead of committing; retrying");
-        await this.save();
+        if (f) return yield* new InjectedCrash({ message: "fault step reconciled instead of committing; retrying" });
         return false;
       }
-      const r = await exportEvents(port, store, appender, { writer: wasmWriter(await wasm, "zstd3"), tuning: this.tuning() });
+      const r = yield* exportEvents(port, store, appender, { writer, tuning: this.tuning() });
       b.attempts = 0;
       b.lastError = null;
       b.steps++;
@@ -135,38 +146,44 @@ export class ExportCoordinator extends DurableObject<AnalyticsEnv> {
         b.lastOk = { at: Date.now(), from: r.from, upTo: r.upTo, rows: r.append?.rows ?? 0, status: r.append?.status ?? "reconciled" };
         b.exportedRows += r.append?.status === "committed" ? r.append.rows : 0;
       }
-      await this.save();
       return r !== null;
-    } catch (x) {
-      b.attempts++;
-      b.lastError = String((x as Error)?.stack ?? x).slice(0, 2000);
-      await this.save();
-      return "error";
-    }
+    });
   }
 
   /** Local tests only (TEST_HOOKS=1): crash the next committing step right after its catalog commit. */
-  async testFault(shard: number) {
-    if (this.env.TEST_HOOKS !== "1") throw new Error("test hooks disabled");
-    await this.load(shard);
-    await this.ctx.storage.put("fault", "before-advance");
-    return true;
+  testFault(shard: number) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        if (this.env.TEST_HOOKS !== "1") return false;
+        yield* this.load(shard);
+        yield* this.storage.put("fault", "before-advance");
+        return true;
+      }),
+    );
   }
 
-  async status() {
-    const b = await this.load();
-    return { ...b, alarmAt: await this.ctx.storage.getAlarm() };
+  status() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load();
+        return { ...b, alarmAt: yield* this.storage.getAlarm };
+      }),
+    );
   }
 
   /** Run steps now until caught up (bounded) — admin/test use. */
-  async drain(shard: number, maxSteps = 50) {
-    await this.load(shard);
-    let steps = 0;
-    for (; steps < maxSteps; steps++) {
-      const r = await this.step();
-      if (r === "error") return { steps, error: this.book!.lastError };
-      if (!r) break;
-    }
-    return { steps, error: null };
+  drain(shard: number, maxSteps = 50) {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const b = yield* this.load(shard);
+        let steps = 0;
+        for (; steps < maxSteps; steps++) {
+          const r = yield* this.step();
+          if (r === "error") return { steps, error: b.lastError };
+          if (!r) break;
+        }
+        return { steps, error: null };
+      }),
+    );
   }
 }

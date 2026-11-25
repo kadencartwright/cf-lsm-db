@@ -35,6 +35,8 @@
  * ids) PARK a link: recorded, reported, not applied, until a `force` fact for
  * the pair is written.
  */
+import { type Database, fromUtf8, type SlateError, utf8 } from "@slate/lsm-r2-db";
+import { Effect, Schema } from "effect";
 
 export const IDENTITY_CURSOR = "identity";
 export const DEFAULT_MAX_GROUP = 1000;
@@ -63,47 +65,46 @@ const K = {
   wm: (t: number) => `pid:${t}/~wm`,
 };
 /** Highest fact seq the materializer has applied for the team (0 = none). */
-export const appliedThrough = async (store: IdentityStore, team: number) => Number((await store.get(K.wm(team))) ?? 0);
+export const appliedThrough = (store: IdentityStore, team: number) => store.get(K.wm(team)).pipe(Effect.map((v) => Number(v ?? 0)));
 export const overridesPrefix = K.ovPrefix;
 export const parkedPrefix = K.parkPrefix;
 
 /** Junk ids are refused outright (they would collapse unrelated users). */
-export function checkDistinctId(d: unknown): string {
-  if (typeof d !== "string") throw new IdentityError(400, "distinct_id must be a string");
-  if (d.length > 200 || d.includes("\0")) throw new IdentityError(400, "distinct_id too long or contains NUL");
-  if (JUNK.has(d.trim().toLowerCase())) throw new IdentityError(400, `refusing to merge junk distinct_id ${JSON.stringify(d)}`);
-  return d;
+export function checkDistinctId(d: unknown): Effect.Effect<string, IdentityError> {
+  if (typeof d !== "string") return Effect.fail(idErr(400, "distinct_id must be a string"));
+  if (d.length > 200 || d.includes("\0")) return Effect.fail(idErr(400, "distinct_id too long or contains NUL"));
+  if (JUNK.has(d.trim().toLowerCase())) return Effect.fail(idErr(400, `refusing to merge junk distinct_id ${JSON.stringify(d)}`));
+  return Effect.succeed(d);
 }
 
-export class IdentityError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
+/** A link request the identity rules refuse (400 invalid, 409 conflict). */
+export class IdentityError extends Schema.TaggedError<IdentityError>()("IdentityError", { status: Schema.Number, message: Schema.String }) {}
+const idErr = (status: number, message: string) => new IdentityError({ status, message });
+/** Everything identity reads and rules can fail with. */
+export type IdentityFailure = IdentityError | SlateError;
 
 // ---------------- state access ----------------
 
 /** Read access to one shard's identity keys (latest values). */
 export interface IdentityStore {
-  get(key: string): Promise<string | null>;
+  get(key: string): Effect.Effect<string | null, SlateError>;
   /** All keys with the prefix, in key order. */
-  scan(prefix: string): Promise<{ key: string; value: string }[]>;
+  scan(prefix: string): Effect.Effect<{ key: string; value: string }[], SlateError>;
 }
 
 /** Reads through pending writes (puts and deletes) on top of a store. */
 class Overlay implements IdentityStore {
   readonly writes = new Map<string, string | null>();
   constructor(private readonly base: IdentityStore) {}
-  async get(key: string) {
-    return this.writes.has(key) ? this.writes.get(key)! : this.base.get(key);
+  get(key: string): Effect.Effect<string | null, SlateError> {
+    return this.writes.has(key) ? Effect.succeed(this.writes.get(key)!) : this.base.get(key);
   }
-  async scan(prefix: string) {
-    const m = new Map((await this.base.scan(prefix)).map((x) => [x.key, x.value] as const));
-    for (const [k, v] of this.writes) if (k.startsWith(prefix)) v === null ? m.delete(k) : m.set(k, v);
-    return [...m].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([key, value]) => ({ key, value }));
+  scan(prefix: string): Effect.Effect<{ key: string; value: string }[], SlateError> {
+    return Effect.gen({ self: this }, function* () {
+      const m = new Map((yield* this.base.scan(prefix)).map((x) => [x.key, x.value] as const));
+      for (const [k, v] of this.writes) if (k.startsWith(prefix)) v === null ? m.delete(k) : m.set(k, v);
+      return [...m].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([key, value]) => ({ key, value }));
+    });
   }
   put(key: string, value: string) {
     this.writes.set(key, value);
@@ -140,26 +141,32 @@ export interface ApplyResult {
 }
 
 /** Person id of a distinct_id (point read of the derived state). */
-export async function personOf(store: IdentityStore, team: number, d: string): Promise<string> {
-  return `person:${(await store.get(K.ov(team, d))) ?? d}`;
+export function personOf(store: IdentityStore, team: number, d: string): Effect.Effect<string, IdentityFailure> {
+  return Effect.gen(function* () {
+    return `person:${(yield* store.get(K.ov(team, d))) ?? d}`;
+  });
 }
 
 /** Guard pre-check in the Worker (best effort; the materializer re-checks and parks). */
-export async function precheckLink(store: IdentityStore, team: number, a: string, b: string, o: { force?: boolean; maxGroup?: number; identifying?: string } = {}) {
-  const ga = await groupOf(store, team, a);
-  const gb = await groupOf(store, team, b);
-  if (ga.gid === gb.gid) return { sameGroup: true };
-  const identified = async (g: { gid: string; group: Group | null }, d: string) => (g.group ? g.group.i : (await store.get(K.idf(team, d))) !== null || o.identifying === d ? 1 : 0);
-  if (!o.force && (await identified(ga, a)) > 0 && (await identified(gb, b)) > 0) throw new IdentityError(409, "both sides already belong to identified persons; pass force to merge them");
-  const size = (ga.group?.n ?? 1) + (gb.group?.n ?? 1);
-  if (size > (o.maxGroup ?? DEFAULT_MAX_GROUP)) throw new IdentityError(409, `merged person would have ${size} distinct_ids (cap ${o.maxGroup ?? DEFAULT_MAX_GROUP})`);
-  return { sameGroup: false };
+export function precheckLink(store: IdentityStore, team: number, a: string, b: string, o: { force?: boolean; maxGroup?: number; identifying?: string } = {}) {
+  return Effect.gen(function* () {
+    const ga = yield* groupOf(store, team, a);
+    const gb = yield* groupOf(store, team, b);
+    if (ga.gid === gb.gid) return { sameGroup: true };
+    const identified = (g: { gid: string; group: Group | null }, d: string) => (g.group ? Effect.succeed(g.group.i) : store.get(K.idf(team, d)).pipe(Effect.map((v) => (v !== null || o.identifying === d ? 1 : 0))));
+    if (!o.force && (yield* identified(ga, a)) > 0 && (yield* identified(gb, b)) > 0) return yield* idErr(409, "both sides already belong to identified persons; pass force to merge them");
+    const size = (ga.group?.n ?? 1) + (gb.group?.n ?? 1);
+    if (size > (o.maxGroup ?? DEFAULT_MAX_GROUP)) return yield* idErr(409, `merged person would have ${size} distinct_ids (cap ${o.maxGroup ?? DEFAULT_MAX_GROUP})`);
+    return { sameGroup: false };
+  });
 }
 
-async function groupOf(store: IdentityStore, team: number, d: string): Promise<{ gid: string; group: Group | null }> {
-  const gid = await store.get(K.ov(team, d));
-  if (gid === null) return { gid: `\0single:${d}`, group: null };
-  return { gid, group: JSON.parse((await store.get(K.grp(team, gid)))!) as Group };
+function groupOf(store: IdentityStore, team: number, d: string): Effect.Effect<{ gid: string; group: Group | null }, IdentityFailure> {
+  return Effect.gen(function* () {
+    const gid = yield* store.get(K.ov(team, d));
+    if (gid === null) return { gid: `\0single:${d}`, group: null };
+    return { gid, group: JSON.parse((yield* store.get(K.grp(team, gid)))!) as Group };
+  });
 }
 
 /** Parse a fact key into its team and kind, or null for derived/foreign keys. */
@@ -174,11 +181,13 @@ export function parseFact(key: string): { team: number; kind: "edge"; a: string;
 }
 
 /** The pair's latest operation (Worker side: decides whether a new fact is needed). */
-export async function latestPairOp(store: IdentityStore, team: number, a: string, b: string): Promise<{ gen: number; op: PairOp | null }> {
-  const facts = await store.scan(pairPrefix(team, a, b));
-  const last = facts[facts.length - 1];
-  if (!last) return { gen: 0, op: null };
-  return { gen: Number(last.key.slice(pairPrefix(team, a, b).length)), op: (JSON.parse(last.value) as { op: PairOp }).op };
+export function latestPairOp(store: IdentityStore, team: number, a: string, b: string): Effect.Effect<{ gen: number; op: PairOp | null }, IdentityFailure> {
+  return Effect.gen(function* () {
+    const facts = yield* store.scan(pairPrefix(team, a, b));
+    const last = facts[facts.length - 1];
+    if (!last) return { gen: 0, op: null };
+    return { gen: Number(last.key.slice(pairPrefix(team, a, b).length)), op: (JSON.parse(last.value) as { op: PairOp }).op };
+  });
 }
 
 /**
@@ -187,131 +196,135 @@ export async function latestPairOp(store: IdentityStore, team: number, a: string
  * Re-applying versions that were already applied is a no-op (each processed
  * edge version is recorded with its seq).
  */
-export async function applyFacts(base: IdentityStore, facts: FactVersion[], o: { maxGroup?: number } = {}): Promise<ApplyResult> {
-  const st = new Overlay(base);
-  const res: ApplyResult = { writes: st.writes, applied: 0, parked: 0, recomputed: 0, skipped: 0 };
-  const maxGroup = o.maxGroup ?? DEFAULT_MAX_GROUP;
-  // Replay guard: compare with the watermark as committed BEFORE this application
-  // (several facts share one seq when they were written in one batch).
-  const committed = new Map<number, number>();
-  for (const f of [...facts].sort((x, y) => x.seq - y.seq)) {
-    const p = parseFact(f.key);
-    if (!p) continue;
-    const t = p.team;
-    if (!committed.has(t)) committed.set(t, await appliedThrough(base, t));
-    if (f.seq <= committed.get(t)!) {
-      res.skipped++; // already applied (replay after a crash)
-      continue;
-    }
-    st.put(K.wm(t), String(f.seq));
-    if (p.kind === "idf") {
-      if (f.value === null || (await st.get(K.idf(t, p.d))) !== null) {
-        res.skipped++;
+export function applyFacts(base: IdentityStore, facts: FactVersion[], o: { maxGroup?: number } = {}): Effect.Effect<ApplyResult, IdentityFailure> {
+  return Effect.gen(function* () {
+    const st = new Overlay(base);
+    const res: ApplyResult = { writes: st.writes, applied: 0, parked: 0, recomputed: 0, skipped: 0 };
+    const maxGroup = o.maxGroup ?? DEFAULT_MAX_GROUP;
+    // Replay guard: compare with the watermark as committed BEFORE this application
+    // (several facts share one seq when they were written in one batch).
+    const committed = new Map<number, number>();
+    for (const f of [...facts].sort((x, y) => x.seq - y.seq)) {
+      const p = parseFact(f.key);
+      if (!p) continue;
+      const t = p.team;
+      if (!committed.has(t)) committed.set(t, yield* appliedThrough(base, t));
+      if (f.seq <= committed.get(t)!) {
+        res.skipped++; // already applied (replay after a crash)
         continue;
       }
-      st.put(K.idf(t, p.d), String(f.seq));
-      const g = await groupOf(st, t, p.d);
-      if (g.group) st.put(K.grp(t, g.gid), JSON.stringify({ ...g.group, i: g.group.i + 1 }));
-      continue;
-    }
-    if (f.value === null) {
-      res.skipped++; // facts are never deleted
-      continue;
-    }
-    const { a, b } = p;
-    const prev = await st.get(K.adj(t, a, b));
-    const parked = await st.get(K.park(t, a, b));
-    const fact = JSON.parse(f.value) as { op?: PairOp; p?: string; f?: boolean };
-    const op = fact.op ?? "link";
-    if (op === "force") {
-      // Retry a parked link without the identified-persons guard (the size cap still holds).
-      if (parked === null) {
-        res.skipped++;
+      st.put(K.wm(t), String(f.seq));
+      if (p.kind === "idf") {
+        if (f.value === null || (yield* st.get(K.idf(t, p.d))) !== null) {
+          res.skipped++;
+          continue;
+        }
+        st.put(K.idf(t, p.d), String(f.seq));
+        const g = yield* groupOf(st, t, p.d);
+        if (g.group) st.put(K.grp(t, g.gid), JSON.stringify({ ...g.group, i: g.group.i + 1 }));
         continue;
       }
-      const pk = JSON.parse(parked) as { s: number; r: string; p: string };
-      const outcome = await link(st, t, a, b, pk.s, pk.p, true, maxGroup);
-      if (outcome === "applied") {
-        st.del(K.park(t, a, b));
-        res.applied++;
-      } else st.put(K.park(t, a, b), JSON.stringify({ ...pk, r: outcome }));
-      continue;
-    }
-    if (op === "unlink") {
-      // Unmerge (retraction).
-      if (parked !== null) st.del(K.park(t, a, b));
-      if (prev === null) {
-        if (parked === null) res.skipped++;
+      if (f.value === null) {
+        res.skipped++; // facts are never deleted
         continue;
       }
-      st.del(K.adj(t, a, b));
-      st.del(K.adj(t, b, a));
-      await recompute(st, t, a, maxGroup);
-      res.recomputed++;
-      continue;
+      const { a, b } = p;
+      const prev = yield* st.get(K.adj(t, a, b));
+      const parked = yield* st.get(K.park(t, a, b));
+      const fact = JSON.parse(f.value) as { op?: PairOp; p?: string; f?: boolean };
+      const op = fact.op ?? "link";
+      if (op === "force") {
+        // Retry a parked link without the identified-persons guard (the size cap still holds).
+        if (parked === null) {
+          res.skipped++;
+          continue;
+        }
+        const pk = JSON.parse(parked) as { s: number; r: string; p: string };
+        const outcome = yield* link(st, t, a, b, pk.s, pk.p, true, maxGroup);
+        if (outcome === "applied") {
+          st.del(K.park(t, a, b));
+          res.applied++;
+        } else st.put(K.park(t, a, b), JSON.stringify({ ...pk, r: outcome }));
+        continue;
+      }
+      if (op === "unlink") {
+        // Unmerge (retraction).
+        if (parked !== null) st.del(K.park(t, a, b));
+        if (prev === null) {
+          if (parked === null) res.skipped++;
+          continue;
+        }
+        st.del(K.adj(t, a, b));
+        st.del(K.adj(t, b, a));
+        yield* recompute(st, t, a, maxGroup);
+        res.recomputed++;
+        continue;
+      }
+      if (prev !== null || parked !== null) {
+        res.skipped++; // the pair is already linked (or parked): a duplicate link keeps the original position
+        continue;
+      }
+      const primary = fact.p === b ? b : a;
+      const outcome = yield* link(st, t, a, b, f.seq, primary, Boolean(fact.f), maxGroup);
+      if (outcome === "applied") res.applied++;
+      else {
+        st.put(K.park(t, a, b), JSON.stringify({ s: f.seq, r: outcome, p: primary }));
+        res.parked++;
+      }
     }
-    if (prev !== null || parked !== null) {
-      res.skipped++; // the pair is already linked (or parked): a duplicate link keeps the original position
-      continue;
-    }
-    const primary = fact.p === b ? b : a;
-    const outcome = await link(st, t, a, b, f.seq, primary, Boolean(fact.f), maxGroup);
-    if (outcome === "applied") res.applied++;
-    else {
-      st.put(K.park(t, a, b), JSON.stringify({ s: f.seq, r: outcome, p: primary }));
-      res.parked++;
-    }
-  }
-  return res;
+    return res;
+  });
 }
 
 /** Merge the groups of a and b (rule B), or report the guard that refuses it. */
-async function link(st: Overlay, t: number, a: string, b: string, seq: number, primary: string, force: boolean, maxGroup: number, guards = true): Promise<"applied" | "identified" | "size" | "junk"> {
-  for (const d of [a, b]) if (JUNK.has(d.trim().toLowerCase())) return "junk";
-  const ga = await groupOf(st, t, a);
-  const gb = await groupOf(st, t, b);
-  const adj = JSON.stringify({ s: seq, p: primary, a: true } satisfies Adj);
-  if (ga.gid === gb.gid) {
+function link(st: Overlay, t: number, a: string, b: string, seq: number, primary: string, force: boolean, maxGroup: number, guards = true): Effect.Effect<"applied" | "identified" | "size" | "junk", IdentityFailure> {
+  return Effect.gen(function* () {
+    for (const d of [a, b]) if (JUNK.has(d.trim().toLowerCase())) return "junk";
+    const ga = yield* groupOf(st, t, a);
+    const gb = yield* groupOf(st, t, b);
+    const adj = JSON.stringify({ s: seq, p: primary, a: true } satisfies Adj);
+    if (ga.gid === gb.gid) {
+      st.put(K.adj(t, a, b), adj);
+      st.put(K.adj(t, b, a), adj);
+      return "applied";
+    }
+    const ident = (g: { group: Group | null }, d: string) => (g.group ? Effect.succeed(g.group.i) : st.get(K.idf(t, d)).pipe(Effect.map((v) => (v !== null ? 1 : 0))));
+    const ia = yield* ident(ga, a);
+    const ib = yield* ident(gb, b);
+    const na = ga.group?.n ?? 1;
+    const nb = gb.group?.n ?? 1;
+    if (guards) {
+      if (!force && ia > 0 && ib > 0) return "identified";
+      if (na + nb > maxGroup) return "size";
+    }
     st.put(K.adj(t, a, b), adj);
     st.put(K.adj(t, b, a), adj);
+    // Winner: the older existing group; an existing group beats a never-linked id;
+    // two never-linked ids form a group named after the primary side.
+    let win: { gid: string; group: Group; d: string };
+    let lose: { gid: string; group: Group | null; d: string };
+    if (ga.group && gb.group) [win, lose] = ga.group.f <= gb.group.f ? [{ ...ga, group: ga.group, d: a }, { ...gb, d: b }] : [{ ...gb, group: gb.group, d: b }, { ...ga, d: a }];
+    else if (ga.group) [win, lose] = [{ ...ga, group: ga.group, d: a }, { ...gb, d: b }];
+    else if (gb.group) [win, lose] = [{ ...gb, group: gb.group, d: b }, { ...ga, d: a }];
+    else {
+      const other = primary === a ? b : a;
+      const group: Group = { f: seq, n: 1, i: (yield* st.get(K.idf(t, primary))) !== null ? 1 : 0 };
+      st.put(K.ov(t, primary), primary);
+      st.put(K.mem(t, primary, primary), "");
+      win = { gid: primary, group, d: primary };
+      lose = { gid: `\0single:${other}`, group: null, d: other };
+    }
+    const moving = lose.group ? (yield* st.scan(K.memPrefix(t, lose.gid))).map((x) => x.key.slice(K.memPrefix(t, lose.gid).length)) : [lose.d];
+    for (const d of moving) {
+      st.put(K.ov(t, d), win.gid);
+      st.put(K.mem(t, win.gid, d), "");
+      if (lose.group) st.del(K.mem(t, lose.gid, d));
+    }
+    if (lose.group) st.del(K.grp(t, lose.gid));
+    const li = lose.group ? lose.group.i : (yield* st.get(K.idf(t, lose.d))) !== null ? 1 : 0;
+    st.put(K.grp(t, win.gid), JSON.stringify({ f: win.group.f, n: win.group.n + moving.length, i: win.group.i + li } satisfies Group));
     return "applied";
-  }
-  const ident = async (g: { group: Group | null }, d: string) => (g.group ? g.group.i : (await st.get(K.idf(t, d))) !== null ? 1 : 0);
-  const ia = await ident(ga, a);
-  const ib = await ident(gb, b);
-  const na = ga.group?.n ?? 1;
-  const nb = gb.group?.n ?? 1;
-  if (guards) {
-    if (!force && ia > 0 && ib > 0) return "identified";
-    if (na + nb > maxGroup) return "size";
-  }
-  st.put(K.adj(t, a, b), adj);
-  st.put(K.adj(t, b, a), adj);
-  // Winner: the older existing group; an existing group beats a never-linked id;
-  // two never-linked ids form a group named after the primary side.
-  let win: { gid: string; group: Group; d: string };
-  let lose: { gid: string; group: Group | null; d: string };
-  if (ga.group && gb.group) [win, lose] = ga.group.f <= gb.group.f ? [{ ...ga, group: ga.group, d: a }, { ...gb, d: b }] : [{ ...gb, group: gb.group, d: b }, { ...ga, d: a }];
-  else if (ga.group) [win, lose] = [{ ...ga, group: ga.group, d: a }, { ...gb, d: b }];
-  else if (gb.group) [win, lose] = [{ ...gb, group: gb.group, d: b }, { ...ga, d: a }];
-  else {
-    const other = primary === a ? b : a;
-    const group: Group = { f: seq, n: 1, i: (await st.get(K.idf(t, primary))) !== null ? 1 : 0 };
-    st.put(K.ov(t, primary), primary);
-    st.put(K.mem(t, primary, primary), "");
-    win = { gid: primary, group, d: primary };
-    lose = { gid: `\0single:${other}`, group: null, d: other };
-  }
-  const moving = lose.group ? (await st.scan(K.memPrefix(t, lose.gid))).map((x) => x.key.slice(K.memPrefix(t, lose.gid).length)) : [lose.d];
-  for (const d of moving) {
-    st.put(K.ov(t, d), win.gid);
-    st.put(K.mem(t, win.gid, d), "");
-    if (lose.group) st.del(K.mem(t, lose.gid, d));
-  }
-  if (lose.group) st.del(K.grp(t, lose.gid));
-  const li = lose.group ? lose.group.i : (await st.get(K.idf(t, lose.d))) !== null ? 1 : 0;
-  st.put(K.grp(t, win.gid), JSON.stringify({ f: win.group.f, n: win.group.n + moving.length, i: win.group.i + li } satisfies Group));
-  return "applied";
+  });
 }
 
 /**
@@ -319,38 +332,41 @@ async function link(st: Overlay, t: number, a: string, b: string, seq: number, p
  * singletons (after an unmerge or a moved link). Edges that were applied stay
  * applied (guards are not re-evaluated); parked links stay parked.
  */
-async function recompute(st: Overlay, t: number, d: string, maxGroup: number) {
-  const gid = await st.get(K.ov(t, d));
-  if (gid === null) return;
-  const members = (await st.scan(K.memPrefix(t, gid))).map((x) => x.key.slice(K.memPrefix(t, gid).length));
-  const edges = new Map<string, { x: string; y: string } & Adj>();
-  for (const m of members)
-    for (const r of await st.scan(K.adjPrefix(t, m))) {
-      const y = r.key.slice(K.adjPrefix(t, m).length);
-      const e = JSON.parse(r.value) as Adj;
-      if (e.a) edges.set(m < y ? `${m}\0${y}` : `${y}\0${m}`, { x: m < y ? m : y, y: m < y ? y : m, ...e });
+function recompute(st: Overlay, t: number, d: string, maxGroup: number) {
+  return Effect.gen(function* () {
+    const gid = yield* st.get(K.ov(t, d));
+    if (gid === null) return;
+    const members = (yield* st.scan(K.memPrefix(t, gid))).map((x) => x.key.slice(K.memPrefix(t, gid).length));
+    const edges = new Map<string, { x: string; y: string } & Adj>();
+    for (const m of members)
+      for (const r of yield* st.scan(K.adjPrefix(t, m))) {
+        const y = r.key.slice(K.adjPrefix(t, m).length);
+        const e = JSON.parse(r.value) as Adj;
+        if (e.a) edges.set(m < y ? `${m}\0${y}` : `${y}\0${m}`, { x: m < y ? m : y, y: m < y ? y : m, ...e });
+      }
+    for (const m of members) {
+      st.del(K.ov(t, m));
+      st.del(K.mem(t, gid, m));
     }
-  for (const m of members) {
-    st.del(K.ov(t, m));
-    st.del(K.mem(t, gid, m));
-  }
-  st.del(K.grp(t, gid));
-  for (const e of [...edges.values()].sort((p, q) => p.s - q.s)) await link(st, t, e.x, e.y, e.s, e.p, true, maxGroup, false);
+    st.del(K.grp(t, gid));
+    for (const e of [...edges.values()].sort((p, q) => p.s - q.s)) yield* link(st, t, e.x, e.y, e.s, e.p, true, maxGroup, false);
+  });
 }
 
-/** IdentityStore over anything with the DB's get + prefix-scan shape. */
-export function identityStore(db: { get(key: Uint8Array): Promise<{ value: Uint8Array } | null>; scanPrefix(prefix: Uint8Array): AsyncIterable<{ key: Uint8Array; value: Uint8Array }> }): IdentityStore {
-  const te = new TextEncoder();
-  const td = new TextDecoder();
+/** IdentityStore over the DB facade's get + prefix scan (latest committed values). */
+export function identityStore(db: Pick<Database, "get" | "scanPrefix">): IdentityStore {
   return {
-    get: async (k) => {
-      const r = await db.get(te.encode(k));
-      return r ? td.decode(r.value) : null;
-    },
-    scan: async (p) => {
-      const out: { key: string; value: string }[] = [];
-      for await (const it of db.scanPrefix(te.encode(p))) out.push({ key: td.decode(it.key), value: td.decode(it.value) });
-      return out;
-    },
+    get: (k) => db.get(utf8(k)).pipe(Effect.map((r) => (r.value ? fromUtf8(r.value) : null))),
+    scan: (p) =>
+      Effect.gen(function* () {
+        const out: { key: string; value: string }[] = [];
+        let after: Uint8Array | undefined;
+        for (;;) {
+          const page = yield* db.scanPrefix(utf8(p), { limit: 1000, ...(after ? { after } : {}) });
+          for (const it of page.items) out.push({ key: fromUtf8(it.key), value: fromUtf8(it.value) });
+          if (!page.more || !page.items.length) return out;
+          after = page.items[page.items.length - 1]!.key;
+        }
+      }),
   };
 }

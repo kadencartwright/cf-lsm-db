@@ -12,6 +12,8 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { compactTable, type CompactionRun } from "@slate/lake-iceberg";
+import { Effect } from "effect";
+import { describeCause, doStorage, singleFlight } from "./durable.ts";
 import { computeConfigured, computeFor, lakeHandles } from "./lake-env.ts";
 import { EVENTS_SORT, NAMESPACE, TABLE } from "./schema.ts";
 import type { AnalyticsEnv } from "./worker.ts";
@@ -21,44 +23,71 @@ interface Book {
   lastRun: (CompactionRun & { at: number; maintenance?: unknown }) | null;
   lastError: string | null;
 }
+type RunResult = { ok: true; run: NonNullable<Book["lastRun"]> } | { ok: false; error: string };
+const emptyBook = (): Book => ({ runs: 0, lastRun: null, lastError: null });
 
 export class LayoutCompactor extends DurableObject<AnalyticsEnv> {
-  private running: Promise<unknown> | null = null;
+  private readonly storage = doStorage(this.ctx);
+  private readonly flight = singleFlight<RunResult>();
 
   private interval() {
     return Number(this.env.COMPACT_INTERVAL_MS ?? 600_000);
   }
 
   /** Make sure the periodic alarm is armed (idempotent). */
-  async ensureScheduled() {
-    if (!computeConfigured(this.env)) return false;
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + this.interval());
-    return true;
+  ensureScheduled() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        if (!computeConfigured(this.env)) return false;
+        if ((yield* this.storage.getAlarm) === null) yield* this.storage.setAlarm(Date.now() + this.interval());
+        return true;
+      }),
+    );
   }
 
-  override async alarm() {
-    await this.run().catch(() => undefined);
-    if (computeConfigured(this.env)) await this.ctx.storage.setAlarm(Date.now() + this.interval());
+  override alarm() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        yield* this.runOnce({});
+        if (computeConfigured(this.env)) yield* this.storage.setAlarm(Date.now() + this.interval());
+      }),
+    );
   }
 
   /** One compaction + maintenance pass (also callable by admins). */
   run(o: { maintenance?: boolean } = {}) {
-    this.running ??= this.doRun(o).finally(() => (this.running = null));
-    return this.running as ReturnType<LayoutCompactor["doRun"]>;
+    return Effect.runPromise(this.runOnce(o));
   }
 
-  private async doRun(o: { maintenance?: boolean }) {
-    const book = (await this.ctx.storage.get<Book>("book")) ?? { runs: 0, lastRun: null, lastError: null };
-    try {
-      const { appender, catalog } = lakeHandles(this.env, this.env.COMPACTOR_CLIENT_ID ? { clientId: this.env.COMPACTOR_CLIENT_ID, clientSecret: this.env.COMPACTOR_CLIENT_SECRET ?? "" } : undefined);
+  private runOnce(o: { maintenance?: boolean }) {
+    return this.flight(
+      Effect.gen({ self: this }, function* () {
+        const book = (yield* this.storage.get<Book>("book")) ?? emptyBook();
+        const r = yield* Effect.result(this.pass(o));
+        if (r._tag === "Success") {
+          book.runs++;
+          book.lastRun = r.success;
+          book.lastError = r.success.partitions.find((p) => p.error)?.error ?? null;
+        } else book.lastError = describeCause(r.failure);
+        yield* this.storage.put("book", book);
+        return r._tag === "Success" ? ({ ok: true, run: r.success } as const) : ({ ok: false, error: book.lastError! } as const);
+      }),
+    );
+  }
+
+  private pass(o: { maintenance?: boolean }) {
+    return Effect.gen({ self: this }, function* () {
+      const env = this.env;
+      const { appender, catalog } = yield* lakeHandles(env, env.COMPACTOR_CLIENT_ID ? { clientId: env.COMPACTOR_CLIENT_ID, clientSecret: env.COMPACTOR_CLIENT_SECRET ?? "" } : undefined);
+      const compute = yield* computeFor(env);
       // Passes of ≤ 8 partitions until nothing qualifies (bounded: 16 passes per run; the alarm continues later).
       const run: CompactionRun = { planned: 0, partitions: [], ms: 0 };
       const t0 = Date.now();
       for (let pass = 0; pass < 16; pass++) {
-        const r = await compactTable(appender, computeFor(this.env), {
+        const r = yield* compactTable(appender, compute, {
           sortBy: EVENTS_SORT,
-          minFiles: Number(this.env.COMPACT_MIN_FILES ?? 8),
-          maxRowsPerFile: Number(this.env.COMPACT_MAX_ROWS_PER_FILE ?? 100_000),
+          minFiles: Number(env.COMPACT_MIN_FILES ?? 8),
+          maxRowsPerFile: Number(env.COMPACT_MAX_ROWS_PER_FILE ?? 100_000),
           maxPartitions: 8,
         });
         run.planned += r.planned;
@@ -68,24 +97,20 @@ export class LayoutCompactor extends DurableObject<AnalyticsEnv> {
       run.ms = Date.now() - t0;
       let maintenance: unknown;
       if (o.maintenance !== false && run.partitions.some((p) => p.commit === "committed")) {
-        const m = (op: string, extra: Record<string, unknown> = {}) => catalog.request("POST", "/slate/maintenance", { op, namespace: NAMESPACE, table: TABLE, ...extra }).then((r) => r.json);
-        const graceMs = this.env.COMPACT_FILE_GRACE_MS ? Number(this.env.COMPACT_FILE_GRACE_MS) : undefined;
-        const ageMs = this.env.COMPACT_SNAPSHOT_AGE_MS ? Number(this.env.COMPACT_SNAPSHOT_AGE_MS) : undefined;
-        maintenance = { expire: await m("expire-snapshots", ageMs === undefined ? {} : { maxSnapshotAgeMs: ageMs, minSnapshotsToKeep: 1 }), removeFiles: await m("remove-files", graceMs === undefined ? {} : { graceMs }) };
+        const m = (op: string, extra: Record<string, unknown> = {}) => catalog.request("POST", "/slate/maintenance", { op, namespace: NAMESPACE, table: TABLE, ...extra }).pipe(Effect.map((r) => r.json));
+        const graceMs = env.COMPACT_FILE_GRACE_MS ? Number(env.COMPACT_FILE_GRACE_MS) : undefined;
+        const ageMs = env.COMPACT_SNAPSHOT_AGE_MS ? Number(env.COMPACT_SNAPSHOT_AGE_MS) : undefined;
+        maintenance = { expire: yield* m("expire-snapshots", ageMs === undefined ? {} : { maxSnapshotAgeMs: ageMs, minSnapshotsToKeep: 1 }), removeFiles: yield* m("remove-files", graceMs === undefined ? {} : { graceMs }) };
       }
-      book.runs++;
-      book.lastRun = { ...run, at: Date.now(), maintenance };
-      book.lastError = run.partitions.find((p) => p.error)?.error ?? null;
-      await this.ctx.storage.put("book", book);
-      return book.lastRun;
-    } catch (x) {
-      book.lastError = String((x as Error)?.stack ?? x).slice(0, 2000);
-      await this.ctx.storage.put("book", book);
-      throw x;
-    }
+      return { ...run, at: Date.now(), maintenance };
+    });
   }
 
-  async status() {
-    return { ...((await this.ctx.storage.get<Book>("book")) ?? { runs: 0, lastRun: null, lastError: null }), alarmAt: await this.ctx.storage.getAlarm(), computeConfigured: computeConfigured(this.env) };
+  status() {
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        return { ...((yield* this.storage.get<Book>("book")) ?? emptyBook()), alarmAt: yield* this.storage.getAlarm, computeConfigured: computeConfigured(this.env) };
+      }),
+    );
   }
 }

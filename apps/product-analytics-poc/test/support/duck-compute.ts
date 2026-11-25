@@ -9,16 +9,30 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
-import type { LakeCompute, QueryResponse, QuerySource } from "@slate/lake-iceberg";
-import type { ObjectStore } from "@slate/lsm-r2-db";
+import { ComputeError, type LakeCompute, type QueryResponse, type QuerySource } from "@slate/lake-iceberg";
+import type { ObjectStoreShape } from "@slate/lsm-r2-db";
+import { Effect } from "effect";
 
 const duckType: Record<string, string> = { int: "INTEGER", long: "BIGINT", string: "VARCHAR", timestamptz: "TIMESTAMPTZ", timestamp: "TIMESTAMP", boolean: "BOOLEAN", double: "DOUBLE" };
 
-export function duckCompute(store: ObjectStore, keyFor: (uri: string) => string): LakeCompute & { calls: number } {
+export function duckCompute(store: ObjectStoreShape, keyFor: (uri: string) => string): LakeCompute & { calls: number } {
   const self = {
     calls: 0,
-    rewrite: () => Promise.reject(new Error("rewrite is not emulated")),
-    async query(sql: string, sources: QuerySource[], setup: string[] = []): Promise<QueryResponse> {
+    rewrite: () => Effect.fail(new ComputeError({ grpcStatus: 12, message: "rewrite is not emulated" })),
+    query: (sql: string, sources: QuerySource[], setup: string[] = []): Effect.Effect<QueryResponse, ComputeError> =>
+      Effect.gen(function* () {
+        // Fetch the Parquet inputs from the store first (Effect), then run DuckDB (Promise boundary).
+        const files = new Map<string, Uint8Array>();
+        for (const s of sources)
+          for (const uri of s.parquetPaths ?? []) {
+            const b = yield* store.get(keyFor(uri)).pipe(Effect.mapError((e) => new ComputeError({ grpcStatus: 5, message: e.message })));
+            if (!b) return yield* new ComputeError({ grpcStatus: 5, message: `missing ${uri}` });
+            files.set(uri, b);
+          }
+        return yield* Effect.promise(() => runDuck(sql, sources, setup, files));
+      }),
+  };
+  const runDuck = async (sql: string, sources: QuerySource[], setup: string[], files: Map<string, Uint8Array>): Promise<QueryResponse> => {
       self.calls++;
       const t0 = performance.now();
       const dir = mkdtempSync(join(tmpdir(), "duckc-"));
@@ -31,8 +45,7 @@ export function duckCompute(store: ObjectStore, keyFor: (uri: string) => string)
           const parts: string[] = [];
           const paths: string[] = [];
           for (const [i, uri] of (s.parquetPaths ?? []).entries()) {
-            const b = await store.get(keyFor(uri));
-            if (!b) throw new Error(`missing ${uri}`);
+            const b = files.get(uri)!;
             const p = join(dir, `${s.name}-${i}.parquet`);
             writeFileSync(p, b);
             paths.push(`'${p}'`);
@@ -57,7 +70,6 @@ export function duckCompute(store: ObjectStore, keyFor: (uri: string) => string)
         c.closeSync?.();
         rmSync(dir, { recursive: true, force: true });
       }
-    },
   };
   return self;
 }

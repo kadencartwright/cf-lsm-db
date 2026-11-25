@@ -26,11 +26,12 @@
  *   everything else              the engine API (/v1, /admin, /test)
  */
 import { type CatalogEnv, IcebergCatalogDO, routeCatalog } from "@slate/lake-iceberg/catalog/worker";
-import { utf8 } from "@slate/lsm-r2-db";
-import { authenticate, createSlateHandler, type Env as EngineEnv, ShardOwner, shardStub, unwrapRpc } from "@slate/lsm-r2-db/cloudflare";
-import { shardFor } from "@slate/lsm-r2-db";
 import { handleS3Gateway, type LakeComputeContainer } from "@slate/lake-iceberg/compute/container";
-import { ExportCoordinator, type ShardStatus } from "./coordinator.ts";
+import { shardFor, utf8 } from "@slate/lsm-r2-db";
+import { bodyJson, createSlateHandler, type Env as EngineEnv, json, requireRole, respond, type RouteLayer, ShardOwner, shardClient, WorkerContext, WorkerEnv } from "@slate/lsm-r2-db/cloudflare";
+import { Effect, Layer } from "effect";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { ExportCoordinator } from "./coordinator.ts";
 import { FreshQuery } from "./fresh-query.ts";
 import { appliedThrough, checkDistinctId, IDENTITY_CURSOR, IdentityError, idfKey, latestPairOp, overridesPrefix, pairFactKey, parkedPrefix, personOf, precheckLink } from "./identity.ts";
 import { IdentityMaterializer, shardIdentityStore } from "./identity-materializer.ts";
@@ -69,7 +70,6 @@ export interface AnalyticsEnv extends EngineEnv, CatalogEnv {
   R2_GATEWAY_BUCKETS?: string;
 }
 
-const json = (v: unknown, status = 200) => Response.json(v, { status });
 const coordinator = (env: AnalyticsEnv, shard: number) => env.EXPORTER.get(env.EXPORTER.idFromName(`export-${shard}`));
 const shards = (env: AnalyticsEnv) => Number(env.SHARD_COUNT ?? "4");
 /** Per-isolate poke throttle: at most one coordinator call per shard per second from each isolate. */
@@ -92,165 +92,187 @@ const identityShard = (env: AnalyticsEnv, team: number) => shardFor(utf8(`pid:${
 const materializer = (env: AnalyticsEnv, shard: number) => env.IDENTITY.get(env.IDENTITY.idFromName(`identity-${shard}`));
 const lastIdentityPoke = new Map<number, number>();
 
+/** Run `f` after the response (ctx.waitUntil); failures are ignored. */
+const background = (f: () => Promise<unknown>) => WorkerContext.pipe(Effect.map((ctx) => ctx.waitUntil(f().catch(() => undefined))));
+const invalid = (message: string) => json({ error: "InvalidRequest", message }, 400);
+const promise = <A>(f: () => Promise<A>) => Effect.promise(f);
+
 /** Identity facts are append-only and write-once: write those not yet present (one atomic batch on the team's shard). */
-async function writeFacts(env: AnalyticsEnv, ctx: ExecutionContext, team: number, facts: { key: string; value: string | null }[], requestId: string) {
-  const shard = identityShard(env, team);
-  const owner = shardStub(env, shard);
-  const ops = [];
-  for (const f of facts) {
-    const cur = (await unwrapRpc(owner.get(shard, utf8(f.key)))) as { value: Uint8Array | null };
-    if (f.value === null ? cur.value !== null : cur.value === null) ops.push(f.value === null ? { kind: "del" as const, key: utf8(f.key) } : { kind: "put" as const, key: utf8(f.key), value: utf8(f.value) });
-  }
-  const receipt = ops.length ? await unwrapRpc(owner.write(shard, ops, requestId.slice(0, 128))) : null;
-  const now = Date.now();
-  if (ops.length && (lastIdentityPoke.get(shard) ?? 0) + 250 < now) {
-    lastIdentityPoke.set(shard, now);
-    ctx.waitUntil(materializer(env, shard).poke(shard).catch(() => undefined));
-  }
-  return { written: ops.length, receipt };
-}
+const writeFacts = (env: AnalyticsEnv, team: number, facts: { key: string; value: string | null }[], requestId: string) =>
+  Effect.gen(function* () {
+    const shard = identityShard(env, team);
+    const owner = shardClient(env, shard);
+    const ops = [];
+    for (const f of facts) {
+      const cur = yield* owner.get(utf8(f.key));
+      if (f.value === null ? cur.value !== null : cur.value === null) ops.push(f.value === null ? { kind: "del" as const, key: utf8(f.key) } : { kind: "put" as const, key: utf8(f.key), value: utf8(f.value) });
+    }
+    const receipt = ops.length ? yield* owner.write(ops, requestId.slice(0, 128)) : null;
+    const now = Date.now();
+    if (ops.length && (lastIdentityPoke.get(shard) ?? 0) + 250 < now) {
+      lastIdentityPoke.set(shard, now);
+      yield* background(() => materializer(env, shard).poke(shard));
+    }
+    return { written: ops.length, receipt };
+  });
 
-async function identityWatermark(env: AnalyticsEnv, team: number) {
-  const shard = identityShard(env, team);
-  const st = (await unwrapRpc(shardStub(env, shard).status(shard))) as ShardStatus;
-  return { shard, watermark: st.cursors[IDENTITY_CURSOR]?.seq ?? 0, lastSeq: st.lastSeq };
-}
+const identityWatermark = (env: AnalyticsEnv, team: number) =>
+  Effect.gen(function* () {
+    const shard = identityShard(env, team);
+    const st = yield* shardClient(env, shard).status();
+    return { shard, watermark: st.cursors[IDENTITY_CURSOR]?.seq ?? 0, lastSeq: st.lastSeq };
+  });
 
-async function analytics(req: Request, env: AnalyticsEnv, ctx: ExecutionContext): Promise<Response | null> {
-  const u = new URL(req.url);
-  if (u.pathname.startsWith("/__lake-s3/") && env.LAKE_GATEWAY_KEY) return handleS3Gateway(req, env as never, { pathPrefix: "/__lake-s3", accessKey: env.LAKE_GATEWAY_KEY });
+const analyticsEnv = WorkerEnv.pipe(Effect.map((e) => e as AnalyticsEnv));
+
+/** /analytics/v1/* */
+const analytics = Effect.gen(function* () {
+  const env = yield* analyticsEnv;
+  const req = yield* HttpServerRequest.HttpServerRequest;
+  const u = new URL(req.url, "http://slate");
   if (!compactorArmed && computeConfigured(env)) {
     compactorArmed = true;
-    ctx.waitUntil(compactor(env).ensureScheduled().catch(() => (compactorArmed = false)));
+    yield* background(() => compactor(env).ensureScheduled().catch(() => (compactorArmed = false)));
   }
-  if (u.pathname.startsWith("/iceberg/")) {
-    if (!env.CATALOG_AUTH_SECRET) await authenticate(req, env.SLATE_API_TOKENS, "admin");
-    return routeCatalog(req, env);
-  }
-  if (!u.pathname.startsWith("/analytics/v1/")) return null;
   const parts = u.pathname.split("/").filter(Boolean);
   const op = parts[2];
-  if (req.method === "POST" && op === "capture") {
-    await authenticate(req, env.SLATE_API_TOKENS, "write");
-    const b = (await req.json()) as { team: number; events: CaptureEvent[]; requestId?: string };
-    if (!Number.isSafeInteger(b.team) || b.team <= 0 || !Array.isArray(b.events) || !b.events.length || b.events.length > 500) return json({ error: "InvalidRequest", message: "team and 1..500 events required" }, 400);
+  const m = req.method;
+  if (m === "POST" && op === "capture") {
+    yield* requireRole("write");
+    const b = yield* bodyJson<{ team: number; events: CaptureEvent[]; requestId?: string }>();
+    if (!Number.isSafeInteger(b.team) || b.team <= 0 || !Array.isArray(b.events) || !b.events.length || b.events.length > 500) return invalid("team and 1..500 events required");
+    if (b.events.some((e) => typeof e.event !== "string" || typeof e.distinct_id !== "string")) return invalid("event and distinct_id are required");
     const now = Date.now();
     const ops = b.events.map((e, i) => {
-      if (typeof e.event !== "string" || typeof e.distinct_id !== "string") throw new Error("event and distinct_id are required");
       const ts = e.timestamp ?? now;
       const uuid = e.uuid ?? `${b.requestId ?? crypto.randomUUID()}-${i}`;
       const row = { uuid, team_id: b.team, event: e.event, distinct_id: e.distinct_id, timestamp: ts, session_id: e.session_id ?? "", browser: String(e.properties?.$browser ?? ""), os: String(e.properties?.$os ?? ""), country: String(e.properties?.$geoip_country_code ?? ""), current_url: String(e.properties?.$current_url ?? ""), properties: JSON.stringify(e.properties ?? {}) };
       return { kind: "put" as const, key: utf8(eventKey(b.team, ts, uuid)), value: utf8(JSON.stringify(row)) };
     });
     const shard = shardFor(ops[0]!.key, shards(env));
-    const receipt = await unwrapRpc(shardStub(env, shard).write(shard, ops, b.requestId));
+    const receipt = yield* shardClient(env, shard).write(ops, b.requestId);
     if ((lastPoke.get(shard) ?? 0) + 1000 < now) {
       lastPoke.set(shard, now);
-      ctx.waitUntil(coordinator(env, shard).poke(shard).catch(() => undefined));
+      yield* background(() => coordinator(env, shard).poke(shard));
     }
     return json(receipt);
   }
-  if (req.method === "POST" && (op === "identify" || op === "alias" || op === "merge" || op === "unmerge")) {
-    await authenticate(req, env.SLATE_API_TOKENS, op === "unmerge" ? "admin" : "write");
-    const b = (await req.json()) as { team: number; anon?: string; user?: string; a?: string; b?: string; force?: boolean };
-    try {
-      if (!Number.isSafeInteger(b.team) || b.team <= 0) throw new IdentityError(400, "team required");
-      const a = checkDistinctId(op === "identify" ? (b.anon ?? b.a) : b.a);
-      const c = checkDistinctId(op === "identify" ? (b.user ?? b.b) : b.b);
+  if (m === "POST" && (op === "identify" || op === "alias" || op === "merge" || op === "unmerge")) {
+    yield* requireRole(op === "unmerge" ? "admin" : "write");
+    const b = yield* bodyJson<{ team: number; anon?: string; user?: string; a?: string; b?: string; force?: boolean }>();
+    return yield* Effect.gen(function* () {
+      if (!Number.isSafeInteger(b.team) || b.team <= 0) return yield* new IdentityError({ status: 400, message: "team required" });
+      const a = yield* checkDistinctId(op === "identify" ? (b.anon ?? b.a) : b.a);
+      const c = yield* checkDistinctId(op === "identify" ? (b.user ?? b.b) : b.b);
       if (a === c) return json({ op, linked: false, reason: "same id" });
       const t = b.team;
       const store = shardIdentityStore(env, identityShard(env, t));
-      const last = await latestPairOp(store, t, a, c);
+      const last = yield* latestPairOp(store, t, a, c);
       const next = (o: "link" | "unlink" | "force", extra: Record<string, unknown> = {}) => ({ key: pairFactKey(t, a, c, last.gen + 1), value: JSON.stringify({ op: o, p: a, ...extra }) });
       const rid = `${op}:${t}:${a < c ? a : c}:${a < c ? c : a}:${last.gen + 1}`;
       if (op === "unmerge") {
         if (last.op === null || last.op === "unlink") return json({ op, written: 0, reason: "not linked" });
-        return json({ op, ...(await writeFacts(env, ctx, t, [next("unlink")], rid)) });
+        return json({ op, ...(yield* writeFacts(env, t, [next("unlink")], rid)) });
       }
-      const parked = (await store.get(`${parkedPrefix(t)}${a < c ? `${a}\0${c}` : `${c}\0${a}`}`)) !== null;
-      if (op === "merge" && b.force && parked) return json({ op, released: true, ...(await writeFacts(env, ctx, t, [next("force")], rid)) });
+      const parked = (yield* store.get(`${parkedPrefix(t)}${a < c ? `${a}\0${c}` : `${c}\0${a}`}`)) !== null;
+      if (op === "merge" && b.force && parked) return json({ op, released: true, ...(yield* writeFacts(env, t, [next("force")], rid)) });
       const facts: { key: string; value: string }[] = [];
       let pre = { sameGroup: false };
       if (last.op === null || last.op === "unlink") {
-        pre = await precheckLink(store, t, a, c, { force: Boolean(b.force), maxGroup: Number(env.IDENTITY_MAX_GROUP ?? 1000), identifying: op === "identify" ? c : undefined });
+        pre = yield* precheckLink(store, t, a, c, { force: Boolean(b.force), maxGroup: Number(env.IDENTITY_MAX_GROUP ?? 1000), identifying: op === "identify" ? c : undefined });
         facts.push(next("link", b.force ? { f: true } : {}));
       }
       if (op === "identify") facts.push({ key: idfKey(t, c), value: "1" });
-      return json({ op, sameGroup: pre.sameGroup, ...(await writeFacts(env, ctx, t, facts, rid)) });
-    } catch (x) {
-      if (x instanceof IdentityError) return json({ error: x.status === 409 ? "Conflict" : "InvalidRequest", message: x.message }, x.status);
-      throw x;
-    }
+      return json({ op, sameGroup: pre.sameGroup, ...(yield* writeFacts(env, t, facts, rid)) });
+    }).pipe(Effect.catchTag("IdentityError", (x) => Effect.succeed(json({ error: x.status === 409 ? "Conflict" : "InvalidRequest", message: x.message }, x.status))));
   }
-  if (req.method === "GET" && op === "person") {
-    await authenticate(req, env.SLATE_API_TOKENS, "read");
+  if (m === "GET" && op === "person") {
+    yield* requireRole("read");
     const team = Number(u.searchParams.get("team"));
     const d = u.searchParams.get("distinct_id") ?? "";
-    if (!Number.isSafeInteger(team) || !d) return json({ error: "InvalidRequest", message: "team and distinct_id required" }, 400);
+    if (!Number.isSafeInteger(team) || !d) return invalid("team and distinct_id required");
+    const store = shardIdentityStore(env, identityShard(env, team));
+    return json({ team, distinct_id: d, person: yield* personOf(store, team, d), appliedThrough: yield* appliedThrough(store, team), ...(yield* identityWatermark(env, team)) });
+  }
+  if (m === "GET" && op === "identity") {
+    yield* requireRole("read");
+    const team = Number(u.searchParams.get("team"));
+    if (!Number.isSafeInteger(team)) return invalid("team required");
     const shard = identityShard(env, team);
     const store = shardIdentityStore(env, shard);
-    return json({ team, distinct_id: d, person: await personOf(store, team, d), appliedThrough: await appliedThrough(store, team), ...(await identityWatermark(env, team)) });
+    const parked = (yield* store.scan(parkedPrefix(team))).map((x) => ({ pair: x.key.slice(parkedPrefix(team).length).split("\0"), ...JSON.parse(x.value) }));
+    return json({ team, ...(yield* identityWatermark(env, team)), appliedThrough: yield* appliedThrough(store, team), materializer: yield* promise(() => materializer(env, shard).status()), parked });
   }
-  if (req.method === "GET" && op === "identity") {
-    await authenticate(req, env.SLATE_API_TOKENS, "read");
-    const team = Number(u.searchParams.get("team"));
-    if (!Number.isSafeInteger(team)) return json({ error: "InvalidRequest", message: "team required" }, 400);
-    const shard = identityShard(env, team);
-    const store = shardIdentityStore(env, shard);
-    const parked = (await store.scan(parkedPrefix(team))).map((x) => ({ pair: x.key.slice(parkedPrefix(team).length).split("\0"), ...JSON.parse(x.value) }));
-    return json({ team, ...(await identityWatermark(env, team)), appliedThrough: await appliedThrough(store, team), materializer: await materializer(env, shard).status(), parked });
+  if (m === "POST" && op === "identity-drain" && env.TEST_HOOKS === "1") {
+    yield* requireRole("admin");
+    const shard = identityShard(env, Number(u.searchParams.get("team")));
+    return json(yield* promise(() => materializer(env, shard).drain(shard)));
   }
-  if (req.method === "POST" && op === "identity-drain" && env.TEST_HOOKS === "1") {
-    await authenticate(req, env.SLATE_API_TOKENS, "admin");
-    const team = Number(u.searchParams.get("team"));
-    const shard = identityShard(env, team);
-    return json(await materializer(env, shard).drain(shard));
-  }
-  if (req.method === "POST" && op === "query") {
-    await authenticate(req, env.SLATE_API_TOKENS, "read");
+  if (m === "POST" && op === "query") {
+    yield* requireRole("read");
     if (!computeConfigured(env)) return json({ error: "Unavailable", message: "lake-compute is not configured" }, 503);
-    const b = (await req.json()) as { team: number; sql: string; setup?: string[]; receipts?: { shard: number; seq: number }[] };
-    if (!Number.isSafeInteger(b.team) || typeof b.sql !== "string") return json({ error: "InvalidRequest", message: "team and sql required" }, 400);
-    const h = lakeHandles(env);
+    const b = yield* bodyJson<{ team: number; sql: string; setup?: string[]; receipts?: { shard: number; seq: number }[] }>();
+    if (!Number.isSafeInteger(b.team) || typeof b.sql !== "string") return invalid("team and sql required");
+    const h = yield* lakeHandles(env);
     const identity = {
-      overrides: async (team: number) => {
-        const store = shardIdentityStore(env, identityShard(env, team));
-        const rows = (await store.scan(overridesPrefix(team))).map((x) => ({ distinct_id: x.key.slice(overridesPrefix(team).length), person_id: `person:${x.value}` }));
-        return { rows, watermark: (await identityWatermark(env, team)).watermark };
-      },
+      overrides: (team: number) =>
+        Effect.gen(function* () {
+          const store = shardIdentityStore(env, identityShard(env, team));
+          const rows = (yield* store.scan(overridesPrefix(team))).map((x) => ({ distinct_id: x.key.slice(overridesPrefix(team).length), person_id: `person:${x.value}` }));
+          return { rows, watermark: (yield* identityWatermark(env, team)).watermark };
+        }),
     };
-    const fq = new FreshQuery({ tail: shardTailPort(env), catalog: h.catalog, appender: h.appender, store: h.store, keyFor: h.keyFor, compute: computeFor(env), identity, shardOf: (t) => shardFor(utf8(`ev:${t}/`), shards(env)) });
+    const fq = new FreshQuery({ tail: shardTailPort(env), catalog: h.catalog, appender: h.appender, store: h.store, keyFor: h.keyFor, compute: yield* computeFor(env), identity, shardOf: (t) => shardFor(utf8(`ev:${t}/`), shards(env)) });
     const t0 = Date.now();
-    const r = await fq.team(b.team, b.sql, b.receipts ?? [], b.setup ?? []);
+    const r = yield* fq.team(b.team, b.sql, b.receipts ?? [], b.setup ?? []);
     return json({ ...r, ms: Date.now() - t0 });
   }
-  if (req.method === "POST" && op === "compact") {
-    await authenticate(req, env.SLATE_API_TOKENS, "admin");
+  if (m === "POST" && op === "compact") {
+    yield* requireRole("admin");
     if (!computeConfigured(env)) return json({ error: "Unavailable", message: "lake-compute is not configured" }, 503);
-    return json(await compactor(env).run());
+    const r = (yield* promise(() => compactor(env).run())) as { ok: boolean; run?: unknown; error?: string };
+    return r.ok ? json(r.run) : json({ error: "Internal", message: r.error }, 500);
   }
-  if (req.method === "GET" && op === "status") {
-    await authenticate(req, env.SLATE_API_TOKENS, "read");
-    const t = await routeCatalog(new Request(`http://x/iceberg/v1/namespaces/${NAMESPACE}/tables/${TABLE}`), env);
-    const md = t.ok ? ((await t.json()) as { metadata: { properties: Record<string, string>; snapshots: unknown[] } }).metadata : null;
+  if (m === "GET" && op === "status") {
+    yield* requireRole("read");
+    const t = yield* routeCatalog(new Request(`http://x/iceberg/v1/namespaces/${NAMESPACE}/tables/${TABLE}`), env);
+    const md = t.ok ? ((yield* promise(() => t.json())) as { metadata: { properties: Record<string, string>; snapshots: unknown[] } }).metadata : null;
     const out = [];
     for (let s = 0; s < shards(env); s++) {
-      const st = (await unwrapRpc(shardStub(env, s).status(s))) as ShardStatus;
-      out.push({ shard: s, lastSeq: st.lastSeq, flushedSeq: st.flushedSeq, cursor: st.cursors[EXPORT_CURSOR]?.seq ?? null, watermark: Number(md?.properties[`slate.export.shard.${s}`] ?? 0), policies: st.policies, coordinator: await coordinator(env, s).status() });
+      const st = yield* shardClient(env, s).status();
+      out.push({ shard: s, lastSeq: st.lastSeq, flushedSeq: st.flushedSeq, cursor: st.cursors[EXPORT_CURSOR]?.seq ?? null, watermark: Number(md?.properties[`slate.export.shard.${s}`] ?? 0), policies: st.policies, coordinator: yield* promise(() => coordinator(env, s).status()) });
     }
-    return json({ table: md ? { snapshots: md.snapshots.length } : null, shards: out, compactor: await compactor(env).status() });
+    return json({ table: md ? { snapshots: md.snapshots.length } : null, shards: out, compactor: yield* promise(() => compactor(env).status()) });
   }
-  if (req.method === "POST" && op === "export" && parts[3] !== undefined) {
-    await authenticate(req, env.SLATE_API_TOKENS, "admin");
+  if (m === "POST" && op === "export" && parts[3] !== undefined) {
+    yield* requireRole("admin");
     const shard = Number(parts[3]);
-    return json(await coordinator(env, shard).drain(shard));
+    return json(yield* promise(() => coordinator(env, shard).drain(shard)));
   }
-  if (req.method === "POST" && op === "test-fault" && parts[3] !== undefined && env.TEST_HOOKS === "1") {
-    await authenticate(req, env.SLATE_API_TOKENS, "admin");
+  if (m === "POST" && op === "test-fault" && parts[3] !== undefined && env.TEST_HOOKS === "1") {
+    yield* requireRole("admin");
     const shard = Number(parts[3]);
-    return json(await coordinator(env, shard).testFault(shard));
+    return json(yield* promise(() => coordinator(env, shard).testFault(shard)));
   }
   return json({ error: "NotFound" }, 404);
-}
+});
 
-export default createSlateHandler<AnalyticsEnv>({ routes: [analytics], health: () => ({ app: "product-analytics-poc" }) });
+/** /iceberg/* → the catalog DOs (its own OAuth2 when CATALOG_AUTH_SECRET is set, else the engine admin token). */
+const iceberg = Effect.gen(function* () {
+  const env = yield* analyticsEnv;
+  if (!env.CATALOG_AUTH_SECRET) yield* requireRole("admin");
+  const web = yield* HttpServerRequest.toWeb(yield* HttpServerRequest.HttpServerRequest);
+  return HttpServerResponse.fromWeb(yield* routeCatalog(web, env));
+});
+
+/** /__lake-s3/* (DEV ONLY, LAKE_GATEWAY_KEY set): the S3 subset lake-compute uses, for a local container. */
+const lakeS3 = Effect.gen(function* () {
+  const env = yield* analyticsEnv;
+  if (!env.LAKE_GATEWAY_KEY) return json({ error: "NotFound" }, 404);
+  const web = yield* HttpServerRequest.toWeb(yield* HttpServerRequest.HttpServerRequest);
+  return HttpServerResponse.fromWeb(yield* handleS3Gateway(web, env as never, { pathPrefix: "/__lake-s3", accessKey: env.LAKE_GATEWAY_KEY }));
+});
+
+const routes: RouteLayer = Layer.mergeAll(HttpRouter.add("*", "/analytics/v1/*", respond(analytics)), HttpRouter.add("*", "/iceberg/*", respond(iceberg)), HttpRouter.add("*", "/__lake-s3/*", respond(lakeS3)));
+
+export default createSlateHandler<AnalyticsEnv>({ routes, health: () => ({ app: "product-analytics-poc" }) });
