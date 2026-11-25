@@ -51,6 +51,10 @@ pnpm install --frozen-lockfile
 | `pnpm demo` | runnable client example against a temporary fixture. Use `pnpm demo -- http://127.0.0.1:1337` to run it against `pnpm dev` |
 | `pnpm restart-check [-- erase]` | stop and restart the persistent `dev` fixture and verify recovery. `erase` also deletes that shard's DO SQLite while the fixture is stopped. Stop `pnpm dev` first |
 | `pnpm bench [-- quick]` | load and operation-count experiment across batching/flush/block settings. Writes `results/bench.{json,md}` |
+| `pnpm analytics up` / `down` | local analytics stack: RustFS, the TypeScript Iceberg REST catalog (OAuth2 + vending) and a Python container used only for interop checks |
+| `pnpm lake e2e [n]` / `bulk <table> <n>` / `query <table>` | the **zero-Python** analytics data path: engine ingest, TypeScript Parquet/Iceberg export (exactly-once), DuckDB (Node) queries. See [docs/analytics-iceberg.md](docs/analytics-iceberg.md) |
+| `pnpm analytics auth-check <table>` / `catalog-crash` | PyIceberg interop checks against our catalog (roles, vending, SIGKILL under concurrent commits) |
+| `pnpm rivet:up` / `rivet:bench` / `rivet:max` / `rivet:down`, `pnpm s3-check` | Rivet + RustFS variant and the RustFS CAS check (see [docs/rivet.md](docs/rivet.md)) |
 | `pnpm reset` | delete all local emulator state (`.alchemy`, `.local`) |
 
 Tests and benchmarks create their own isolated fixtures (`alchemy dev

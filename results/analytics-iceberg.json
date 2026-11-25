@@ -2033,7 +2033,7 @@
     ]
   },
   "authCheck": {
-    "table": "events_e2e_20000_mwvl3g24",
+    "table": "lake_e2e_mwvm3apm",
     "readOnlyWriteBlocked": true,
     "badSecretRefused": true,
     "vendedConfigKeys": [
@@ -2044,7 +2044,7 @@
       "s3.secret-access-key"
     ],
     "vendedScanRows": 1000,
-    "duckdbVendedCount": 20000
+    "duckdbVendedCount": 1000000
   },
   "catalogCrash": {
     "table": "crash_mwvl5tst",

@@ -1,0 +1,714 @@
+{
+  "ingest": {
+    "events": 1000000,
+    "requests": 20002,
+    "eventsPerSec": 18040,
+    "ms": 55433,
+    "perShard": [
+      187106,
+      179034,
+      403364,
+      230496
+    ],
+    "r2": {
+      "get": 8,
+      "rangeGet": 0,
+      "head": 0,
+      "put": 3801,
+      "putIfAbsent": 3739,
+      "putIfAbsentConflict": 0,
+      "list": 8,
+      "delete": 0,
+      "deletedKeys": 0,
+      "bytesRead": 0,
+      "bytesWritten": 1149748755,
+      "classA": 7548,
+      "classB": 8
+    },
+    "commits": 3679
+  },
+  "export": {
+    "exports": [
+      {
+        "shard": 0,
+        "outcome": {
+          "raceA": "committed",
+          "raceB": "already-committed"
+        },
+        "exportedSeq": 3743
+      },
+      {
+        "shard": 1,
+        "outcome": {
+          "first": "committed",
+          "rerunAfterLostRecord": "already-committed",
+          "exportedSeq": 3581
+        },
+        "exportedSeq": 3581
+      },
+      {
+        "shard": 2,
+        "outcome": {
+          "single": "committed"
+        },
+        "exportedSeq": 8068
+      },
+      {
+        "shard": 3,
+        "outcome": {
+          "single": "committed"
+        },
+        "exportedSeq": 4610
+      }
+    ],
+    "ms": 25818,
+    "sstReads": {
+      "get": 0,
+      "rangeGet": 799,
+      "head": 0,
+      "put": 0,
+      "putIfAbsent": 4,
+      "putIfAbsentConflict": 0,
+      "list": 0,
+      "delete": 0,
+      "deletedKeys": 0,
+      "bytesRead": 696790669,
+      "bytesWritten": 902,
+      "classA": 4,
+      "classB": 799
+    }
+  },
+  "verify": {
+    "rows": 1000000,
+    "distinct": 1000000,
+    "perShard": [
+      187106,
+      179034,
+      403364,
+      230496
+    ],
+    "expectedPerShard": [
+      187106,
+      179034,
+      403364,
+      230496
+    ],
+    "snapshots": 4,
+    "exactlyOnce": true
+  },
+  "kvBaseline": {
+    "ms": 108332,
+    "rowsScanned": 234450,
+    "days": 31,
+    "r2": {
+      "get": 0,
+      "rangeGet": 29423,
+      "head": 0,
+      "put": 0,
+      "putIfAbsent": 0,
+      "putIfAbsentConflict": 0,
+      "list": 0,
+      "delete": 0,
+      "deletedKeys": 0,
+      "bytesRead": 140724936,
+      "bytesWritten": 0,
+      "classA": 0,
+      "classB": 29423
+    }
+  },
+  "e2eTable": "lake_e2e_mwvm3apm",
+  "query_lake_e2e_mwvm2z1m": {
+    "rows": 20000,
+    "size": {
+      "dataFiles": 124,
+      "dataBytes": 2079539,
+      "metadataFiles": 13,
+      "metadataBytes": 94727
+    },
+    "queries": [
+      {
+        "team": "big",
+        "teamEvents": 4642,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 30.7,
+            "s3Bytes": 633536,
+            "s3Requests": 129
+          },
+          {
+            "ms": 32.9,
+            "s3Bytes": 633536,
+            "s3Requests": 129
+          },
+          {
+            "ms": 29.9,
+            "s3Bytes": 633536,
+            "s3Requests": 129
+          }
+        ],
+        "resultRows": 31
+      },
+      {
+        "team": "big",
+        "teamEvents": 4642,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 16.3,
+            "s3Bytes": 218684,
+            "s3Requests": 37
+          },
+          {
+            "ms": 18.4,
+            "s3Bytes": 218684,
+            "s3Requests": 37
+          },
+          {
+            "ms": 17.6,
+            "s3Bytes": 218684,
+            "s3Requests": 37
+          }
+        ],
+        "resultRows": 8
+      },
+      {
+        "team": "big",
+        "teamEvents": 4642,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 28,
+            "s3Bytes": 717492,
+            "s3Requests": 98
+          },
+          {
+            "ms": 26.7,
+            "s3Bytes": 717492,
+            "s3Requests": 98
+          },
+          {
+            "ms": 28,
+            "s3Bytes": 717492,
+            "s3Requests": 98
+          }
+        ],
+        "resultRows": 6
+      },
+      {
+        "team": "big",
+        "teamEvents": 4642,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 36.3,
+            "s3Bytes": 672643,
+            "s3Requests": 129
+          },
+          {
+            "ms": 30.6,
+            "s3Bytes": 672643,
+            "s3Requests": 129
+          },
+          {
+            "ms": 31.7,
+            "s3Bytes": 672643,
+            "s3Requests": 129
+          }
+        ],
+        "resultRows": 1
+      },
+      {
+        "team": "median",
+        "teamEvents": 64,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 60.2,
+            "s3Bytes": 1921331,
+            "s3Requests": 303
+          },
+          {
+            "ms": 58.4,
+            "s3Bytes": 1921331,
+            "s3Requests": 303
+          },
+          {
+            "ms": 56.4,
+            "s3Bytes": 1921331,
+            "s3Requests": 303
+          }
+        ],
+        "resultRows": 16
+      },
+      {
+        "team": "median",
+        "teamEvents": 64,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 24.4,
+            "s3Bytes": 539256,
+            "s3Requests": 81
+          },
+          {
+            "ms": 25.2,
+            "s3Bytes": 539256,
+            "s3Requests": 81
+          },
+          {
+            "ms": 21.7,
+            "s3Bytes": 539256,
+            "s3Requests": 81
+          }
+        ],
+        "resultRows": 4
+      },
+      {
+        "team": "median",
+        "teamEvents": 64,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 55.2,
+            "s3Bytes": 1960491,
+            "s3Requests": 278
+          },
+          {
+            "ms": 53.4,
+            "s3Bytes": 1960491,
+            "s3Requests": 278
+          },
+          {
+            "ms": 50.4,
+            "s3Bytes": 1960491,
+            "s3Requests": 278
+          }
+        ],
+        "resultRows": 6
+      },
+      {
+        "team": "median",
+        "teamEvents": 64,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 68.8,
+            "s3Bytes": 2044771,
+            "s3Requests": 402
+          },
+          {
+            "ms": 70.5,
+            "s3Bytes": 2044771,
+            "s3Requests": 402
+          },
+          {
+            "ms": 73.6,
+            "s3Bytes": 2044771,
+            "s3Requests": 402
+          }
+        ],
+        "resultRows": 1
+      }
+    ],
+    "engine": "DuckDB 1.5.6 via @duckdb/node-api (no Python)"
+  },
+  "query_lake_e2e_mwvm3apm": {
+    "rows": 1000000,
+    "size": {
+      "dataFiles": 124,
+      "dataBytes": 75792518,
+      "metadataFiles": 13,
+      "metadataBytes": 95809
+    },
+    "queries": [
+      {
+        "team": "big",
+        "teamEvents": 234450,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 72.6,
+            "s3Bytes": 2631012,
+            "s3Requests": 129
+          },
+          {
+            "ms": 67.4,
+            "s3Bytes": 2631012,
+            "s3Requests": 129
+          },
+          {
+            "ms": 59.2,
+            "s3Bytes": 2631012,
+            "s3Requests": 129
+          }
+        ],
+        "resultRows": 31
+      },
+      {
+        "team": "big",
+        "teamEvents": 234450,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 24.2,
+            "s3Bytes": 723475,
+            "s3Requests": 37
+          },
+          {
+            "ms": 25.7,
+            "s3Bytes": 723475,
+            "s3Requests": 37
+          },
+          {
+            "ms": 24,
+            "s3Bytes": 723475,
+            "s3Requests": 37
+          }
+        ],
+        "resultRows": 8
+      },
+      {
+        "team": "big",
+        "teamEvents": 234450,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 67.9,
+            "s3Bytes": 3717224,
+            "s3Requests": 160
+          },
+          {
+            "ms": 68.8,
+            "s3Bytes": 3717224,
+            "s3Requests": 160
+          },
+          {
+            "ms": 70.1,
+            "s3Bytes": 3717224,
+            "s3Requests": 160
+          }
+        ],
+        "resultRows": 6
+      },
+      {
+        "team": "big",
+        "teamEvents": 234450,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 61.7,
+            "s3Bytes": 3715739,
+            "s3Requests": 129
+          },
+          {
+            "ms": 64.5,
+            "s3Bytes": 3715739,
+            "s3Requests": 129
+          },
+          {
+            "ms": 59.5,
+            "s3Bytes": 3715739,
+            "s3Requests": 129
+          }
+        ],
+        "resultRows": 1
+      },
+      {
+        "team": "median",
+        "teamEvents": 2990,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 81.8,
+            "s3Bytes": 3357934,
+            "s3Requests": 315
+          },
+          {
+            "ms": 94.4,
+            "s3Bytes": 3357934,
+            "s3Requests": 315
+          },
+          {
+            "ms": 82.8,
+            "s3Bytes": 3357934,
+            "s3Requests": 315
+          }
+        ],
+        "resultRows": 31
+      },
+      {
+        "team": "median",
+        "teamEvents": 2990,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 30.9,
+            "s3Bytes": 914235,
+            "s3Requests": 85
+          },
+          {
+            "ms": 29.4,
+            "s3Bytes": 914235,
+            "s3Requests": 85
+          },
+          {
+            "ms": 32.7,
+            "s3Bytes": 914235,
+            "s3Requests": 85
+          }
+        ],
+        "resultRows": 8
+      },
+      {
+        "team": "median",
+        "teamEvents": 2990,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 101.5,
+            "s3Bytes": 3951938,
+            "s3Requests": 346
+          },
+          {
+            "ms": 89.5,
+            "s3Bytes": 3951938,
+            "s3Requests": 346
+          },
+          {
+            "ms": 99.2,
+            "s3Bytes": 3951938,
+            "s3Requests": 346
+          }
+        ],
+        "resultRows": 6
+      },
+      {
+        "team": "median",
+        "teamEvents": 2990,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 105.8,
+            "s3Bytes": 6699088,
+            "s3Requests": 408
+          },
+          {
+            "ms": 104.8,
+            "s3Bytes": 6699088,
+            "s3Requests": 408
+          },
+          {
+            "ms": 112.2,
+            "s3Bytes": 6699088,
+            "s3Requests": 408
+          }
+        ],
+        "resultRows": 1
+      }
+    ],
+    "engine": "DuckDB 1.5.6 via @duckdb/node-api (no Python)"
+  },
+  "bulk_lake_10m": {
+    "events": 10000000,
+    "seconds": 305,
+    "files": 155,
+    "writer": "TypeScript (src/lake)"
+  },
+  "query_lake_10m": {
+    "rows": 10000000,
+    "size": {
+      "dataFiles": 155,
+      "dataBytes": 761491326,
+      "metadataFiles": 16,
+      "metadataBytes": 124292
+    },
+    "queries": [
+      {
+        "team": "big",
+        "teamEvents": 2338900,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 246.9,
+            "s3Bytes": 13969322,
+            "s3Requests": 626
+          },
+          {
+            "ms": 261.1,
+            "s3Bytes": 13969322,
+            "s3Requests": 626
+          },
+          {
+            "ms": 270,
+            "s3Bytes": 13969322,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 31
+      },
+      {
+        "team": "big",
+        "teamEvents": 2338900,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 78.8,
+            "s3Bytes": 3677335,
+            "s3Requests": 166
+          },
+          {
+            "ms": 73.6,
+            "s3Bytes": 3677335,
+            "s3Requests": 166
+          },
+          {
+            "ms": 71.9,
+            "s3Bytes": 3677335,
+            "s3Requests": 166
+          }
+        ],
+        "resultRows": 8
+      },
+      {
+        "team": "big",
+        "teamEvents": 2338900,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 339.1,
+            "s3Bytes": 21388683,
+            "s3Requests": 781
+          },
+          {
+            "ms": 338.6,
+            "s3Bytes": 21388683,
+            "s3Requests": 781
+          },
+          {
+            "ms": 338.7,
+            "s3Bytes": 21388683,
+            "s3Requests": 781
+          }
+        ],
+        "resultRows": 6
+      },
+      {
+        "team": "big",
+        "teamEvents": 2338900,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 303.2,
+            "s3Bytes": 21377129,
+            "s3Requests": 626
+          },
+          {
+            "ms": 335.9,
+            "s3Bytes": 21377129,
+            "s3Requests": 626
+          },
+          {
+            "ms": 320.9,
+            "s3Bytes": 21377129,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 1
+      },
+      {
+        "team": "median",
+        "teamEvents": 30731,
+        "query": "trends_pageviews_daily_30d",
+        "runs": [
+          {
+            "ms": 256.4,
+            "s3Bytes": 16473284,
+            "s3Requests": 626
+          },
+          {
+            "ms": 253.8,
+            "s3Bytes": 16473284,
+            "s3Requests": 626
+          },
+          {
+            "ms": 246.1,
+            "s3Bytes": 16473284,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 31
+      },
+      {
+        "team": "median",
+        "teamEvents": 30731,
+        "query": "trends_pageviews_daily_7d",
+        "runs": [
+          {
+            "ms": 83.4,
+            "s3Bytes": 4167060,
+            "s3Requests": 166
+          },
+          {
+            "ms": 80.1,
+            "s3Bytes": 4167060,
+            "s3Requests": 166
+          },
+          {
+            "ms": 79.9,
+            "s3Bytes": 4167060,
+            "s3Requests": 166
+          }
+        ],
+        "resultRows": 8
+      },
+      {
+        "team": "median",
+        "teamEvents": 30731,
+        "query": "unique_users_by_browser_30d",
+        "runs": [
+          {
+            "ms": 320.6,
+            "s3Bytes": 21342548,
+            "s3Requests": 781
+          },
+          {
+            "ms": 311.5,
+            "s3Bytes": 21342548,
+            "s3Requests": 781
+          },
+          {
+            "ms": 296.6,
+            "s3Bytes": 21342548,
+            "s3Requests": 781
+          }
+        ],
+        "resultRows": 6
+      },
+      {
+        "team": "median",
+        "teamEvents": 30731,
+        "query": "funnel_3step_1h_30d",
+        "runs": [
+          {
+            "ms": 241.8,
+            "s3Bytes": 21331299,
+            "s3Requests": 626
+          },
+          {
+            "ms": 267.3,
+            "s3Bytes": 21331299,
+            "s3Requests": 626
+          },
+          {
+            "ms": 254.1,
+            "s3Bytes": 21331299,
+            "s3Requests": 626
+          }
+        ],
+        "resultRows": 1
+      }
+    ],
+    "engine": "DuckDB 1.5.6 via @duckdb/node-api (no Python)"
+  }
+}

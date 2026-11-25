@@ -11,6 +11,10 @@ import { type CompactionMessage, ShardEngine } from "./core/engine.ts";
 import type { SstRef } from "./core/sst.ts";
 import { CountingStore, FaultStore, type FaultRule, R2Store } from "./core/store.ts";
 import { isolateCache } from "./core/tables.ts";
+import { routeCatalog } from "./catalog/worker.ts";
+import { exportShard } from "./lake/export.ts";
+import { EVENTS_PROPERTIES, EVENTS_SCHEMA, EVENTS_SPEC, IcebergAppender } from "./lake/iceberg.ts";
+import { RestCatalogClient } from "./lake/rest.ts";
 import { defaultConfig, type EngineConfig, type Op, SlateError } from "./core/types.ts";
 import type { ScanOptions } from "./core/view.ts";
 
@@ -219,6 +223,23 @@ export class ShardOwner extends DurableObject<Env> {
   }
   installCompaction(shard: number, jobId: string, token: string, attempt: string, outputs: SstRef[]) {
     return wrap(async () => (await this.eng(shard)).installCompaction(jobId, token, attempt, outputs));
+  }
+
+  /**
+   * Export this shard's flushed, unexported range to an Iceberg table — entirely in
+   * TypeScript inside the DO: SSTs from R2 → Parquet/Avro to R2 → commit through the
+   * slate catalog Durable Objects (in-process fetch, no network hop).
+   */
+  exportIceberg(shard: number, namespace = "analytics", table = "events") {
+    return wrap(async () => {
+      const e = await this.eng(shard);
+      const wh = (this.env.CATALOG_WAREHOUSE ?? "s3://warehouse").replace(/\/$/, "");
+      const cat = new RestCatalogClient("http://catalog/iceberg", undefined, ((url: string, init?: RequestInit) => routeCatalog(new Request(url, init), this.env)) as typeof fetch);
+      await cat.ensureNamespace(namespace);
+      if (!(await cat.loadTable(namespace, table))) await cat.createTable(namespace, { name: table, schema: EVENTS_SCHEMA, "partition-spec": EVENTS_SPEC, properties: EVENTS_PROPERTIES });
+      const appender = new IcebergAppender(this.store, (uri) => uri.slice(wh.length + 1), cat, namespace, table);
+      return exportShard(e, this.store, appender);
+    });
   }
 
   // ---------------- test hooks (TEST_HOOKS=1 only) ----------------

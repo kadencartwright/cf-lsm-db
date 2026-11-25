@@ -1,5 +1,50 @@
 # Prototype: PostHog-style analytics on the engine + Apache Iceberg
 
+> **Current state: zero Python on the data path.** Every step is TypeScript:
+> - ingest (`ShardEngine`);
+> - export (`src/lake/export.ts`);
+> - the Parquet writer (`src/lake/parquet.ts`);
+> - Avro manifests (`src/lake/avro.ts`);
+> - the Iceberg appender and commit (`src/lake/iceberg.ts`, `src/lake/rest.ts`);
+> - the catalog (`src/catalog/`);
+> - queries, through DuckDB's Node bindings (`scripts/lake.ts`).
+>
+> The export also runs inside the shard Durable Object, in workerd (`POST /admin/<shard>/export-iceberg`). Python remains only in explicit interop tests that prove stock PyIceberg works with our catalog and reads our tables: `pnpm analytics auth-check` and `pnpm analytics catalog-crash`. The PyIceberg-based sections further down are the history of how we got here.
+
+## Zero-Python data path (`pnpm lake …`)
+
+- **Parquet writer.** Flat schemas; INT32, INT64, UTF-8 BYTE_ARRAY and TIMESTAMP(MICROS, UTC); required and optional fields with RLE definition levels; PLAIN plus RLE_DICTIONARY for low-cardinality strings; data page v1; GZIP through the standard `CompressionStream`, so it works unchanged in Workers. The footer carries Iceberg field ids, row-group min/max/null statistics and TypeDefinedOrder.
+- **Avro.** An OCF writer (null codec) and reader (null and deflate codecs), plus re-keying by field id so manifest lists written by other engines can be carried forward.
+- **Appender.** For each partition (day), it sorts rows by `(team_id, timestamp)` and writes the Parquet files. It then writes one manifest whose entries inherit snapshot id and sequence number, and a manifest list made of our manifest plus the parent's manifests. Finally it commits `add-snapshot` + `set-snapshot-ref` with `assert-ref-snapshot-id`.
+  - **Exactly-once.** The appender checks the shard watermark first, and the catalog's server-side guard rejects duplicates. On a conflict it rebuilds only the manifest list; on a terminal outcome it deletes its unreferenced files.
+- **Tests.** `test/unit/lake.test.ts` reads TS-written Parquet back through DuckDB and checks types, nulls, dictionary, row groups, statistics and field ids. It also covers an Avro roundtrip and appends against the TS catalog: partitioning, manifest carry-forward, racing appenders where exactly one commits, and losers' files being cleaned up. `test/workers/lake.test.ts` covers the export inside the DO in workerd.
+- **Interop.** Stock PyIceberg reads TS-written tables, including partition and team filters.
+
+### Results (TypeScript writer, GZIP, realistic payloads)
+
+| run | rows | data | files | bytes per event | notes |
+|---|---:|---:|---:|---:|---|
+| end-to-end through the engine (`pnpm lake e2e 1000000`) | 1,000,000 | 72.3 MiB | 124 | ~76 B | ingest ~18k events/s, 7,548 Class A; racing exporters: committed + already-committed; lost-record rerun is a no-op; DuckDB (Node) verify gives 1,000,000 rows, all distinct, per-shard exact, 4 snapshots |
+| bulk (`pnpm lake bulk lake_10m 10000000`) | 10,000,000 | 726 MiB | 155 | ~76 B | writer throughput ~33k rows/s in one Node process (PyIceberg/pyarrow's C++ writer managed ~85k rows/s) |
+
+**Queries on the 1M table, DuckDB via `@duckdb/node-api`:**
+
+| query | latency | bytes read | requests |
+|---|---|---|---|
+| biggest team (234k events) | 24–73 ms | 0.7–3.5 MiB | 37–160 |
+| median team | 29–106 ms | 0.9–6.4 MiB | 85–408 |
+| the same trends query as an engine KV scan | **108 s** | 141 MB | 29,423 |
+
+**Queries on the 10M table:**
+
+| query | latency | bytes read |
+|---|---|---|
+| 30-day insights | 241–339 ms | 13–20 MiB |
+| 7-day insights | 72–83 ms | 3.5–4 MiB |
+
+The PyIceberg-written zstd table of the same size read 19–30 MiB per 30-day query. The TypeScript writer's sorted-by-team files with row-group statistics, plus dictionary encoding, read less.
+
+
 Everything here ran locally on Docker:
 
 - RustFS 1.0.6 as the S3 store

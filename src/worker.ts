@@ -223,6 +223,7 @@ async function handle(req: Request, env: Env): Promise<Response> {
       if (op === "checkpoint") return rpc(s.checkpoint(shard));
       if (op === "maintain") return rpc(s.maintain(shard));
       if (op === "reset-counters") return rpc(s.resetCounters(shard));
+      if (op === "export-iceberg") return rpc(s.exportIceberg(shard, u.searchParams.get("namespace") ?? "analytics", u.searchParams.get("table") ?? "events"));
     }
   }
 
