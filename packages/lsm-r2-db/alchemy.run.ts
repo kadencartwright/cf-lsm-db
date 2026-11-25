@@ -38,6 +38,8 @@ export const Api = Cloudflare.Worker("SlateApi", {
     SHARD_COUNT: String(t.shardCount),
     SLATE_CONFIG: process.env.SLATE_CONFIG ?? "{}",
     TEST_HOOKS: process.env.SLATE_TEST_HOOKS === "1" ? "1" : "0",
+    // Experimental persistent range tier (off unless set; see src/cloudflare/range-cache.ts).
+    SLATE_RANGE_CACHE: process.env.SLATE_RANGE_CACHE ?? "",
     // Token hashes only (the launcher generates a per-fixture dev token).
     SLATE_API_TOKENS: process.env.SLATE_API_TOKENS ?? "[]",
   },

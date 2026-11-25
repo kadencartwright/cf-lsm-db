@@ -1,9 +1,11 @@
 /**
  * ShardOwner Durable Object: owns exactly one shard's ShardEngine.
  *
- * Local SQLite holds only rebuildable control state: the shard binding check and
- * a sparse checkpoint hint written once per checkpoint (not per mutation). Every
- * acknowledged mutation, receipt and snapshot lease lives in R2.
+ * Local SQLite holds only rebuildable state: the shard binding check, a sparse
+ * checkpoint hint written once per checkpoint (not per mutation), and, when the
+ * experimental range tier is enabled, a cache of immutable R2 ranges
+ * (range-cache.ts). Every acknowledged mutation, receipt and snapshot lease
+ * lives in R2.
  *
  * Each engine incarnation lives in its own Scope (its commit worker, group
  * sealing, flushes and checkpoints are fibers there); a restart or a dead engine
@@ -18,9 +20,11 @@ import { type CompactionMessage, ShardEngine } from "../core/engine.ts";
 import { err, type SlateError } from "../core/errors.ts";
 import type { SstRef } from "../core/sst.ts";
 import { countingStore, type CountingStore, type FaultRule, faultStore, type FaultStore, r2Store } from "../core/store.ts";
+import { emptyTierStats } from "../core/ranges.ts";
 import { isolateCache } from "../core/tables.ts";
 import { defaultConfig, type EngineConfig, type Op } from "../core/types.ts";
 import type { ScanOptions } from "../core/view.ts";
+import { DoRangeTier, type RangeCacheConfig, rangeCacheConfigFromEnv } from "./range-cache.ts";
 import { fromWire, runWire, type Wire } from "./wire.ts";
 
 export interface Env {
@@ -33,6 +37,8 @@ export interface Env {
   SLATE_API_TOKENS?: string;
   /** "1" only in local tests/fixtures: enables destructive fault-injection hooks. */
   TEST_HOOKS?: string;
+  /** JSON RangeCacheConfig for the experimental persistent range tier (off unless `enabled`). */
+  SLATE_RANGE_CACHE?: string;
 }
 
 export function configFromEnv(env: { SLATE_CONFIG?: string }, over: Partial<EngineConfig> = {}): EngineConfig {
@@ -56,9 +62,13 @@ export class ShardOwner extends DurableObject<Env> {
   private readonly faults: FaultStore;
   private readonly store: CountingStore;
   private configOverride: Partial<EngineConfig> = {};
+  /** The persistent range tier (null = off), created with the first incarnation. */
+  private tier: DoRangeTier | null = null;
+  private tierConfigOverride: Partial<RangeCacheConfig> | null = null;
+  private tierReady = false;
   private clockOffset = 0;
   /** Instrumentation for cost reports. */
-  private counters = { doRequests: 0, sqliteWrites: 0, alarmsSet: 0, alarmsRun: 0, incarnationsOpened: 0, dispatches: 0 };
+  private counters = { doRequests: 0, sqliteWrites: 0, alarmsSet: 0, alarmsRun: 0, incarnationsOpened: 0, dispatches: 0, tierAlarmFlushes: 0 };
   /** In-memory copy of the armed alarm time; storage is written only when work becomes due earlier. */
   private armedAt: number | null = null;
 
@@ -107,6 +117,7 @@ export class ShardOwner extends DurableObject<Env> {
           const hint = Number(self.meta("checkpointGen") ?? 0);
           const config = configFromEnv(self.env, self.configOverride);
           isolateCache.capacity = config.cacheBytes;
+          const tier = self.rangeTier();
           const scope = yield* Scope.make();
           const engine = yield* ShardEngine.open({
             store: self.store,
@@ -114,6 +125,7 @@ export class ShardOwner extends DurableObject<Env> {
             config,
             clock: self.now,
             checkpointHints: hint ? [hint] : [],
+            ...(tier ? { tiers: { local: tier, syncProbe: tier.cfg.syncProbe } } : {}),
             onCheckpoint: (gen) => self.setMeta("checkpointGen", String(gen)),
             onDue: (at) => self.scheduleAt(at),
             dispatch: (msg) =>
@@ -129,6 +141,15 @@ export class ShardOwner extends DurableObject<Env> {
     });
   }
 
+  /** The range tier per configuration (env, or the test hook's override); null when off. */
+  private rangeTier(): DoRangeTier | null {
+    if (this.tierReady) return this.tier;
+    this.tierReady = true;
+    const cfg = rangeCacheConfigFromEnv(this.env.SLATE_RANGE_CACHE, this.tierConfigOverride ?? {});
+    this.tier = cfg.enabled ? new DoRangeTier(this.ctx.storage.sql, (f) => this.ctx.storage.transactionSync(f), cfg, (at) => this.scheduleAt(at), this.now) : null;
+    return this.tier;
+  }
+
   private with<A>(shard: number, f: (e: ShardEngine) => Effect.Effect<A, SlateError>): Promise<Wire<A>> {
     return runWire(this.eng(shard).pipe(Effect.flatMap(f)));
   }
@@ -139,6 +160,13 @@ export class ShardOwner extends DurableObject<Env> {
       Effect.gen({ self: this }, function* () {
         this.counters.alarmsRun++;
         this.armedAt = null;
+        // Alarm schedule: one bounded batch of cached ranges before maintenance (best-effort, never fails the alarm).
+        const tier = this.tier;
+        if (tier && tier.cfg.schedule === "alarm" && tier.hasWork) {
+          this.counters.tierAlarmFlushes++;
+          tier.flushBatch();
+          if (tier.hasWork) this.scheduleAt(this.now() + tier.cfg.flushDelayMs);
+        }
         if (this.shard === null) {
           const bound = this.meta("shard");
           if (bound === undefined) return;
@@ -182,7 +210,7 @@ export class ShardOwner extends DurableObject<Env> {
 
   // ---------------- control plane ----------------
   status(shard: number) {
-    return this.with(shard, (e) => Effect.sync(() => ({ ...e.status(), r2: this.store.counts, do: this.counters, doId: this.ctx.id.toString() })));
+    return this.with(shard, (e) => Effect.sync(() => ({ ...e.status(), r2: this.store.counts, do: this.counters, doId: this.ctx.id.toString(), rangeCache: this.tier ? { config: this.tier.cfg, ...this.tier.report() } : null, tables: e.reader.stats })));
   }
   resetCounters(shard: number) {
     return this.with(shard, (e) =>
@@ -190,6 +218,8 @@ export class ShardOwner extends DurableObject<Env> {
         this.store.reset();
         for (const k of Object.keys(this.counters) as (keyof typeof this.counters)[]) this.counters[k] = 0;
         e.resetMetrics();
+        this.tier?.resetStats();
+        e.reader.stats = emptyTierStats();
         return true;
       }),
     );
@@ -312,6 +342,40 @@ export class ShardOwner extends DurableObject<Env> {
       }),
     );
   }
+  /**
+   * Range tier experiments: reconfigure the tier (null = env config), optionally
+   * wipe its table, and drop the incarnation, the isolate's RAM cache and the
+   * tier's queue, as a restart of the object would. Then the next request reopens.
+   */
+  testRangeCache(o: { config?: Partial<RangeCacheConfig> | null; wipe?: boolean; flush?: boolean; corrupt?: boolean } = {}) {
+    return this.hook(() =>
+      Effect.gen({ self: this }, function* () {
+        if (o.flush) {
+          const n = this.tier?.flushAll() ?? 0;
+          return { flushed: n, rangeCache: this.tier?.report() ?? null };
+        }
+        if (o.corrupt) {
+          this.ctx.storage.sql.exec("UPDATE range_cache SET b = randomblob(length(b))");
+          return { flushed: 0, rangeCache: this.tier?.report() ?? null };
+        }
+        yield* this.retire();
+        isolateCache.clear();
+        this.tier?.discardMemory();
+        if (o.config !== undefined) {
+          this.tierConfigOverride = o.config;
+          this.tierReady = false;
+          this.tier = null;
+        }
+        const tier = this.rangeTier();
+        if (o.wipe) {
+          if (tier) tier.wipe();
+          else if (this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) AS n FROM sqlite_master WHERE name = 'range_cache'").one().n > 0) this.ctx.storage.sql.exec("DELETE FROM range_cache");
+        }
+        return { flushed: 0, rangeCache: tier?.report() ?? null };
+      }),
+    );
+  }
+
   /** Erase ALL local DO state (SQLite + alarm) and abort the object. R2 is untouched. */
   testEraseLocal() {
     return Effect.runPromise(

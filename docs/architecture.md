@@ -204,6 +204,27 @@ replay. Their absence never affects correctness.
   - **Range source (seam B).** It reads ranges on a local miss. The default is
     the object store, and remote caches decorate it. A reader session's lease
     guard wraps the outermost source.
+- **The owner's DO SQLite range tier** (`cloudflare/range-cache.ts`) is
+  experimental and **off unless configured**: `SLATE_RANGE_CACHE` JSON, or the
+  `/test/<shard>/range-cache` hook. It holds R2 ranges in a rebuildable
+  `range_cache` table beside `meta`. R2 stays the only authority, and the table
+  can be wiped at any time.
+  - **Reads.** `getSync` is a synchronous SELECT and never writes.
+  - **Offers.** Offered bytes go into a bounded, deduplicated in-memory queue.
+    When it is full, the offer is dropped; the engine is never held back. The
+    queue is lost on restart.
+  - **Writes.** They are made in bounded batches, one `transactionSync` each, on
+    one of two schedules:
+    - `background`: a timer;
+    - `alarm`: the shared maintenance alarm is armed, and its handler writes one
+      batch before maintenance.
+  - **Output gate.** `sql.exec` has no unconfirmed option, so cache writes are
+    output-gated like any other write. The batch size is bounded by entries and
+    bytes, not time: the clock doesn't advance inside synchronous code in workerd.
+  - **Experimental policies** (pending D3/D4): admission by read intent
+    (`admit`, default `["point"]`), and FIFO eviction past `capBytes`.
+  - **Cost.** Each cached range costs 2 rows written (the row plus the id index).
+  - **Corruption.** A corrupt row is deleted and replaced in the same batch.
 - **Reader sessions check their lifetime on every read.** `ReadSession.get` /
   `scan` check the lease (renewing it if allowed) before answering, even when
   RAM or the local tier holds every byte. They also check before each fetch. A

@@ -334,6 +334,10 @@ const engineHandler = Effect.gen(function* () {
       return yield* ok(fromWire(() => st.testRestart(config)));
     }
     if (m === "GET" && op === "local") return yield* ok(fromWire(() => st.testLocalState()));
+    if (m === "POST" && op === "range-cache") {
+      const o = yield* bodyJson<Parameters<typeof st.testRangeCache>[0]>({});
+      return yield* ok(fromWire(() => st.testRangeCache(o)));
+    }
     if (m === "GET" && op === "do-id") return json({ id: env.SHARD.idFromName(shardObjectName(shard)).toString() });
     if (m === "POST" && op === "erase-local") {
       // abort() surfaces as an error to the caller: that is the expected outcome.

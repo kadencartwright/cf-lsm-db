@@ -30,7 +30,8 @@
     "reset": "node -e \"for (const d of ['.alchemy','.local']) require('fs').rmSync(d,{recursive:true,force:true})\"",
     "lifecycle-bench": "node --import tsx scripts/lifecycle-bench.ts",
     "core-bench": "node --import tsx scripts/core-bench.ts",
-    "cache-bench": "node --import tsx scripts/cache-bench.ts"
+    "cache-bench": "node --import tsx scripts/cache-bench.ts",
+    "range-cache-bench": "node --import tsx scripts/range-cache-bench.ts"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
