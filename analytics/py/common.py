@@ -61,7 +61,7 @@ def catalog():
 TABLE_PROPS = {"write.parquet.compression-codec": "zstd", "write.target-file-size-bytes": str(128 << 20), "commit.retry.num-retries": "0", "write.parquet.row-group-limit": "16384"}
 
 
-def table(name: str):
+def table(name: str, rebase: bool = False):
     cat = catalog()
     try:
         return cat.load_table(f"{NAMESPACE}.{name}")
@@ -72,6 +72,7 @@ def table(name: str):
     except NamespaceAlreadyExistsError:
         pass
     try:
-        return cat.create_table(f"{NAMESPACE}.{name}", schema=SCHEMA, partition_spec=SPEC, properties=TABLE_PROPS)
+        props = {k: v for k, v in TABLE_PROPS.items() if not (rebase and k == "commit.retry.num-retries")}
+        return cat.create_table(f"{NAMESPACE}.{name}", schema=SCHEMA, partition_spec=SPEC, properties=props)
     except TableAlreadyExistsError:
         return cat.load_table(f"{NAMESPACE}.{name}")

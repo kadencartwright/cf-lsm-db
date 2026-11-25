@@ -3,7 +3,7 @@
 Everything here ran locally on Docker:
 
 - RustFS 1.0.6 as the S3 store
-- `apache/iceberg-rest-fixture:1.10.1` as the Iceberg REST catalog (in-memory SQLite; it loses its tables if restarted)
+- **Our own Iceberg REST catalog** (`src/catalog/`; see below). The first runs used `apache/iceberg-rest-fixture:1.10.1`, which `CATALOG_IMPL=fixture` still selects.
 - A Python worker image with PyIceberg 0.12.0, pyiceberg-core 0.10.1, pyarrow 26.0.0 and DuckDB 1.5.6
 - The TypeScript `ShardEngine` running in Node over `S3Store`
 
@@ -76,10 +76,31 @@ With DuckDB connected straight to RustFS and no proxy, trends queries took **2.0
 - **Small files are the main lever.** Request counts scale with files × row groups. Catalog compaction to about 128 MiB files would cut GETs sharply.
 - **Small teams pay for big ones.** The median team still reads a large share of the bytes. Next steps would be a per-team layout: `bucket(team_id)` partitioning plus sorted files, or per-team rollup tables.
 
+## Hand-rolled Iceberg REST catalog (`src/catalog/`)
+
+- **Core (`core.ts`, platform-agnostic, over `ObjectStore`):**
+  - **Pointer chain.** Each table is a chain of numbered pointer records `catalog/t/<ns>/<table>/v/<N>`, created with If-None-Match:*. A commit loads head N, checks the client's requirements, applies the updates, writes a uniquely named `NNNNN-<uuid>.metadata.json`, then conditionally creates pointer N+1. A writer that loses the race gets 409 `CommitFailedException`.
+  - **Versions are never reused**, including across drop/re-create, so fencing stays sound.
+  - **Head pointers are cached in memory.** Loads probe `v/<N+1>` with a GET instead of listing.
+- **Server-side exactly-once export guard.** A snapshot whose summary carries `slate.shard/seq_from/seq_to` must start at that shard's watermark + 1. The catalog keeps the watermark in table property `slate.export.shard.<n>`, and clients cannot set or remove it. Duplicates, overlaps and gaps are rejected with 409, whatever the client's retry or rebase behaviour.
+- **Hosts:**
+  - **Node (`server.ts`)** runs in the local Docker stack, against RustFS.
+  - **Cloudflare (`worker.ts`)**: the API Worker forwards `/iceberg/v1/...` to one Durable Object per table, or a root object for namespace operations, with R2 as storage.
+- **REST subset.** It implements what PyIceberg 0.12 and DuckDB 1.5 use: config, namespaces (list/create/load/exists/drop/properties), tables (list/create/load/exists/commit/drop/metrics), the v2 requirements, and these updates: assign-uuid, upgrade-format-version, add/set schema, spec and sort order, add-snapshot, set/remove ref, remove-snapshots, set-location, set/remove properties, set/remove statistics.
+- **Not implemented:** views, rename, register, multi-table transactions, credential vending, auth, and metadata-file GC.
+- **Tests:**
+  - `test/unit/catalog.test.ts`: lifecycle, stale-requirement 409, two catalog instances racing over one store (exactly one winner), the export guard, and version numbers never reused.
+  - `test/workers/catalog.test.ts`: the same behaviour through the Worker and DOs over emulated R2.
+- **End-to-end on the hand-rolled catalog (1M events):**
+  - **Duplicate exporters, retries off:** one `committed`, one `already-committed`.
+  - **Duplicate exporters with PyIceberg's auto-rebase re-enabled:** still exactly one commit (`rebaseRace.exactlyOnce: true`). This time the catalog guard is what stops the duplicate.
+  - **Verify:** 1,000,000 rows, all distinct, per-shard counts exact.
+  - **Queries:** DuckDB queries match the fixture runs (same bytes and request counts).
+
 ## Gaps and caveats
 
 - The bulk tables bypass the engine. Only 1M events took the full engine → export → Iceberg path.
-- There is one RustFS container and one catalog fixture with in-memory metadata. Neither catalog durability nor RustFS durability was tested.
+- There is one RustFS container. The hand-rolled catalog is durable in object storage, but crash and recovery of the catalog host were not fault-tested (only concurrent-writer races). RustFS durability was not tested.
 - There is no Iceberg compaction or snapshot expiration. Idempotency scans all snapshots for the shard's last range, and that check would need the engine's `exportedSeq` (already in the chain) once snapshots expire.
 - **Not built yet:**
   - The export job is driven by `scripts/analytics.ts`. It is not a Queue or alarm job, and it does not GC exported SSTs.

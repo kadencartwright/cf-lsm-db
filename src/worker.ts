@@ -8,10 +8,12 @@ import { SnapshotReader } from "./core/reader.ts";
 import { CountingStore, R2Store } from "./core/store.ts";
 import { RangeCache } from "./core/tables.ts";
 import { type Op, SlateError } from "./core/types.ts";
+import { routeCatalog } from "./catalog/worker.ts";
 import { shardFor, shardObjectName } from "./routing.ts";
 import { compactionCounters, configFromEnv, consumeCompactions, type Env, type RpcResult, ShardOwner } from "./shard-owner.ts";
 
 export { ShardOwner };
+export { IcebergCatalogDO } from "./catalog/worker.ts";
 export type { Env };
 
 let readerStore: CountingStore | null = null;
@@ -124,6 +126,7 @@ async function handle(req: Request, env: Env): Promise<Response> {
   const enc: Enc = u.searchParams.get("enc") === "base64" ? "base64" : "utf8";
   const m = req.method;
 
+  if (parts[0] === "iceberg") return routeCatalog(req, env);
   if (parts.length === 1 && parts[0] === "health") return json({ ok: true, mode: "LOCAL-EMULATED", shards: shardCount(env) });
 
   if (parts[0] === "v1") {

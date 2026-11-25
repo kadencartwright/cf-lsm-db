@@ -18,6 +18,8 @@ export interface Env {
   SLATE_BUCKET: R2Bucket;
   COMPACTION_QUEUE: Queue<CompactionMessage>;
   SHARD: DurableObjectNamespace<ShardOwner>;
+  ICEBERG_CATALOG: DurableObjectNamespace<import("./catalog/worker.ts").IcebergCatalogDO>;
+  CATALOG_WAREHOUSE?: string;
   SHARD_COUNT: string;
   SLATE_CONFIG?: string;
   TEST_HOOKS?: string;

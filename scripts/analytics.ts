@@ -61,12 +61,21 @@ async function up() {
       await new Promise((r) => setTimeout(r, 250));
     }
   }
-  if (!tryDocker("inspect", CATALOG))
-    docker("run", "-d", "--name", CATALOG, "--network", NET,
-      "-e", "CATALOG_WAREHOUSE=s3://warehouse/", "-e", "CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO",
-      "-e", `CATALOG_S3_ENDPOINT=http://${RUSTFS}:9000`, "-e", "CATALOG_S3_PATH__STYLE__ACCESS=true",
-      "-e", "AWS_ACCESS_KEY_ID=slatelocal", "-e", "AWS_SECRET_ACCESS_KEY=slatelocalsecret", "-e", "AWS_REGION=us-east-1",
-      "apache/iceberg-rest-fixture:1.10.1");
+  // The Iceberg REST catalog is our own (src/catalog/*), served by Node from this repo (mounted read-only).
+  // CATALOG_IMPL=fixture keeps the Apache REST fixture for comparison.
+  if (tryDocker("inspect", CATALOG) && process.env.CATALOG_RECREATE === "1") docker("rm", "-f", CATALOG);
+  if (!tryDocker("inspect", CATALOG)) {
+    if (process.env.CATALOG_IMPL === "fixture")
+      docker("run", "-d", "--name", CATALOG, "--network", NET,
+        "-e", "CATALOG_WAREHOUSE=s3://warehouse/", "-e", "CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO",
+        "-e", `CATALOG_S3_ENDPOINT=http://${RUSTFS}:9000`, "-e", "CATALOG_S3_PATH__STYLE__ACCESS=true",
+        "-e", "AWS_ACCESS_KEY_ID=slatelocal", "-e", "AWS_SECRET_ACCESS_KEY=slatelocalsecret", "-e", "AWS_REGION=us-east-1",
+        "apache/iceberg-rest-fixture:1.10.1");
+    else
+      docker("run", "-d", "--name", CATALOG, "--network", NET, "-v", `${root}:/app:ro`, "-w", "/app",
+        "-e", `S3_ENDPOINT=http://${RUSTFS}:9000`, "-e", "CATALOG_PORT=8181",
+        "node:24.19.0-bookworm-slim", "node", "--import", "tsx", "src/catalog/server.ts");
+  }
   execFileSync("docker", ["build", "-q", "-t", PY_IMAGE, join(root, "analytics/py")], { stdio: ["ignore", "ignore", "inherit"] });
   if (tryDocker("inspect", PY)) docker("rm", "-f", PY);
   docker("run", "-d", "--name", PY, "--network", NET, "-e", `CATALOG_URI=http://${CATALOG}:8181`, "-e", `S3_ENDPOINT=http://${RUSTFS}:9000`, "-e", `S3_HOSTPORT=${RUSTFS}:9000`, PY_IMAGE);
@@ -172,7 +181,14 @@ async function e2e(n: number) {
     if (plan.shard === 0) {
       // duplicate exporters racing on the same range: exactly one commit
       const [a, b] = await Promise.all([py(args, input), py(args, input)]);
-      outcome = { raceA: JSON.parse(a), raceB: JSON.parse(b) };
+      // same race on a second table with PyIceberg's auto-rebase ON: only the catalog guard stops the duplicate
+      await py(["-c", `from common import table; table("${table}_rebase", rebase=True)`]);
+      const rargs = ["append.py", `${table}_rebase`, String(plan.shard), String(plan.from), String(plan.upTo), "--rebase"];
+      const [c, d] = await Promise.all([py(rargs, input), py(rargs, input)]);
+      const rv = JSON.parse(await py(["-c", `import json; from common import table; t=table("${table}_rebase"); print(json.dumps({"rows": t.scan(selected_fields=("uuid",)).to_arrow().num_rows, "snapshots": len(t.snapshots())}))`]));
+      outcome = { raceA: JSON.parse(a), raceB: JSON.parse(b), rebaseRaceA: JSON.parse(c), rebaseRaceB: JSON.parse(d) };
+      results.rebaseRace = { ...rv, expectedRows: lines.length, exactlyOnce: rv.rows === lines.length && rv.snapshots === 1 };
+      console.error("rebase race", JSON.stringify(results.rebaseRace));
     } else if (plan.shard === 1) {
       // commit landed but the owner never recorded it (crash): the rerun must be a no-op
       const first = JSON.parse(await py(args, input));

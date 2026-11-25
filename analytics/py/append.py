@@ -14,10 +14,12 @@ from pyiceberg.exceptions import CommitFailedException
 from common import ARROW, table
 
 name, shard, seq_from, seq_to = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+REBASE = "--rebase" in sys.argv  # leave PyIceberg's automatic rebase-and-retry ON (relies on the catalog's server-side guard)
 
 
 def committed(t):
-    last = 0
+    # The slate catalog maintains slate.export.shard.<n>; fall back to scanning snapshot summaries.
+    last = int(t.properties.get(f"slate.export.shard.{shard}", 0))
     snap = None
     for s in t.snapshots():
         p = s.summary.additional_properties if s.summary else {}
@@ -38,7 +40,7 @@ tbl = pa.table({k: pa.array(v, type=ARROW.field(k).type) for k, v in cols.items(
 tbl = tbl.sort_by([("team_id", "ascending"), ("timestamp", "ascending")])
 t0 = time.time()
 for attempt in range(20):
-    t = table(name)
+    t = table(name, rebase=REBASE)
     last, snap = committed(t)
     if last >= seq_to:
         print(json.dumps({"status": "already-committed", "snapshotId": str(snap), "rows": 0, "attempts": attempt + 1}))
@@ -53,7 +55,11 @@ for attempt in range(20):
         _, snap = committed(t)
         print(json.dumps({"status": "committed", "snapshotId": str(snap), "rows": tbl.num_rows, "attempts": attempt + 1, "ms": int((time.time() - t0) * 1000)}))
         sys.exit(0)
-    except CommitFailedException:
+    except CommitFailedException as e:
+        if "already committed" in str(e):
+            t = table(name, rebase=REBASE)
+            print(json.dumps({"status": "already-committed", "snapshotId": str(committed(t)[1]), "rows": 0, "attempts": attempt + 1, "rejectedBy": "catalog-guard"}))
+            sys.exit(0)
         time.sleep(0.05 * (attempt + 1))
 print(json.dumps({"status": "gave-up"}))
 sys.exit(3)

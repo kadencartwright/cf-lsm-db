@@ -10,6 +10,7 @@ export const topology = {
   bucket: { binding: "SLATE_BUCKET", name: "slate-local-data" },
   queue: { binding: "COMPACTION_QUEUE", name: "slate-compaction" },
   durable: { binding: "SHARD", className: "ShardOwner" },
+  catalog: { binding: "ICEBERG_CATALOG", className: "IcebergCatalogDO" },
   /** Static routing: shard count is part of the deployment contract. */
   shardCount: 4,
 } as const;

@@ -11,7 +11,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import { topology as t } from "./infra/topology.ts";
-import type { ShardOwner } from "./src/worker.ts";
+import type { IcebergCatalogDO, ShardOwner } from "./src/worker.ts";
 
 // Guard: only the local launcher (scripts/local.ts) sets this, together with an
 // isolated credential-free HOME and CI=true. Running `alchemy deploy` directly fails here.
@@ -24,6 +24,7 @@ const port = Number(process.env.SLATE_PORT ?? 1337);
 export const Bucket = Cloudflare.R2.Bucket("SlateBucket", { name: `${t.bucket.name}-${instance}` });
 export const CompactionQueue = Cloudflare.Queues.Queue("CompactionQueue", { name: `${t.queue.name}-${instance}` });
 export const Shard = Cloudflare.DurableObject<ShardOwner>(t.durable.className, { className: t.durable.className });
+export const Catalog = Cloudflare.DurableObject<IcebergCatalogDO>(t.catalog.className, { className: t.catalog.className });
 
 export const Api = Cloudflare.Worker("SlateApi", {
   name: `${t.worker}-${instance}`,
@@ -34,6 +35,8 @@ export const Api = Cloudflare.Worker("SlateApi", {
     [t.bucket.binding]: Bucket,
     [t.queue.binding]: CompactionQueue,
     [t.durable.binding]: Shard,
+    [t.catalog.binding]: Catalog,
+    CATALOG_WAREHOUSE: `s3://${t.bucket.name}-${instance}`,
     SHARD_COUNT: String(t.shardCount),
     SLATE_CONFIG: process.env.SLATE_CONFIG ?? "{}",
     TEST_HOOKS: process.env.SLATE_TEST_HOOKS === "1" ? "1" : "0",
