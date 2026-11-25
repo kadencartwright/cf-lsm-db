@@ -1,15 +1,94 @@
-# Prototype: PostHog-style analytics on the engine + Apache Iceberg
+# Lake (`@slate/lake-iceberg`) and the analytics POC (`apps/product-analytics-poc`)
 
-> **Current state: zero Python on the data path.** Every step is TypeScript:
-> - ingest (`ShardEngine`);
-> - export (`src/lake/export.ts`);
-> - the Parquet writer (`src/lake/parquet.ts`);
-> - Avro manifests (`src/lake/avro.ts`);
-> - the Iceberg appender and commit (`src/lake/iceberg.ts`, `src/lake/rest.ts`);
-> - the catalog (`src/catalog/`);
-> - queries, through DuckDB's Node bindings (`scripts/lake.ts`).
->
-> The export also runs inside the shard Durable Object, in workerd (`POST /admin/<shard>/export-iceberg`). Python remains only in explicit interop tests that prove stock PyIceberg works with our catalog and reads our tables: `pnpm analytics auth-check` and `pnpm analytics catalog-crash`. The PyIceberg-based sections further down are the history of how we got here.
+> **Module boundary.** The database (`packages/lsm-r2-db`) knows nothing on this
+> page. The lake package is generic Iceberg tooling (catalog, writers,
+> manifests, maintenance, a cursor exporter); the analytics POC supplies the
+> schema, keys, row mapping, export scheduling, identity and eviction policy,
+> and composes everything in its own Worker (`apps/product-analytics-poc/src/worker.ts`)
+> and Alchemy stack. Python remains only in explicit PyIceberg interop checks.
+
+## Analytics lifecycle on the DB's public API
+
+### Keys and layout (POC-owned)
+
+- `ev:<team>/<ts:13>/<uuid>` → event JSON. The routing segment `ev:<team>` keeps a
+  team on one shard. `pid:<team>/edge/<a>\0<b>` → identity facts.
+- Iceberg `analytics.events`: partitioned by `day(timestamp)`, clustered by
+  `(team_id, timestamp)`; columns include lineage `_shard`, `_seq`.
+
+### Continuous export (`src/coordinator.ts`, `src/exporter.ts`, lake `src/export.ts`)
+
+- **ExportCoordinator** Durable Object per shard, driven by its own alarm. Capture
+  pokes it (throttled per isolate); while it is behind it re-arms immediately,
+  otherwise it polls every `EXPORT_IDLE_MS` for up to 10 minutes after the last
+  poke, then sleeps.
+- **Each step is bounded** (`maxSeqs`, default 20k seqs): reconcile → plan the
+  next contiguous flushed range after the DB cursor → read the range straight
+  from R2 (`readChanges`) → write Parquet (Rust→wasm, zstd3) + manifests →
+  commit with `slate.shard/seq_from/seq_to` → advance the DB cursor. Memory is
+  bounded however far behind it is.
+- **Authoritative state is not in the coordinator**: the DB cursor (R2 commit
+  chain) and the catalog watermark (`slate.export.shard.<n>`) are. Coordinator
+  storage holds only backoff bookkeeping.
+- **Exactly-once catalog acceptance**: the catalog guard accepts each range once
+  regardless of racing exporters; a crash after the catalog commit but before
+  the cursor advance is reconciled on the next step (`reconciledFrom`).
+- **Retries**: exponential backoff with jitter (250 ms … 60 s); `status`
+  reports attempts and the last error. A trapped wasm instance is never reused.
+- **Node loop**: the same `exportEvents` runs in Node for large backfills
+  (`scripts/lake.ts`).
+- **Demonstrated automatically** in workerd tests and on the local Alchemy stack
+  (`pnpm --filter @slate/product-analytics-poc demo`): 20,000 events captured over
+  HTTP reached Iceberg exactly once (`total-records = 20000`) 2.8 s after ingest
+  finished, with no export call; per-shard cursor = watermark = lastSeq.
+
+### Fresh queries (`src/fresh-query.ts`)
+
+Contract, per shard *i* (no global atomic snapshot):
+
+1. Pin an Iceberg snapshot *S* with a catalog **query lease** (expiry keeps *S*
+   and its files). Read the watermark *Wᵢ* from *S*'s metadata.
+2. Pin a **per-shard cut**: a durable DB snapshot at *cutᵢ* ≥ every write
+   receipt the caller passes (read-your-writes). The DB snapshot also stops
+   opt-in eviction from dropping anything visible at *cutᵢ*.
+3. Rows = *S* rows with `_shard = i AND _seq ≤ min(Wᵢ, cutᵢ)` ∪ DB changes with
+   seq in (*Wᵢ*, *cutᵢ*] (event keys only).
+4. Release both.
+
+Every acknowledged event with seq ≤ *cutᵢ* appears exactly once: exports are
+contiguous and exactly-once, eviction never passes the export cursor (≤ *Wᵢ*),
+and the pinned snapshot protects the tail. Shards are cut independently.
+Tests: exact row sets across 6 rounds of racing exports, crashed exports with
+reconciliation, eviction, snapshot expiry and file cleanup; and a query whose
+tail read is preceded by a full export + eviction still returns all rows from
+the DB (the cut blocked eviction).
+
+### Retention and maintenance
+
+- **Tail eviction (opt-in)**: with `ANALYTICS_TAIL_EVICTION=1` the app installs
+  the DB retention policy `{prefix: "ev:", cursor: "iceberg-events"}`. Events are
+  evicted by compaction only after catalog publication and cursor advance,
+  never beyond a live snapshot or another consumer's pin; dedupe receipts are
+  unaffected. Identity facts and other keys are never evicted.
+- **Iceberg** (catalog admin endpoint `POST /v1/slate/maintenance {op}`):
+  `expire-snapshots` (keeps refs/tags, the newest `min-snapshots-to-keep`,
+  snapshots younger than `max-snapshot-age-ms`, snapshots pinned by query
+  leases; guarded by `assert-ref-snapshot-id(main)`), `remove-files` (deletes
+  data files/manifests/manifest lists unreachable from **every** retained
+  snapshot and from undecided transactions, older than a grace; never because a
+  file is absent from the latest snapshot; re-checks the head after listing),
+  `orphan-metadata` (metadata JSON), `reclaim-pointers` (fenced pointer-history
+  reclamation). Appenders abort commits older than `maxCommitAgeMs` (< grace),
+  so cleanup cannot delete files of a slow in-flight commit.
+
+### Identity (`src/identity.ts`)
+
+Grow-only link facts per team; person = connected component; canonical id =
+`person:` + smallest distinct_id. Idempotent (fact keys + derived request ids),
+order-independent (concurrent merges converge without read-modify-write),
+transitive, permanent (no unmerge), applied at query time (events keep raw
+distinct_ids). Tested with concurrent merges in 3 orders, reopen from storage,
+and a DuckDB person count.
 
 ## Zero-Python data path (`pnpm lake …`)
 
@@ -206,6 +285,72 @@ Version numbers are never reused, including across drop, re-create and rename, a
   - The 20k end-to-end run (export races, verify, queries) passes with auth on.
 - **Process-level crash (`pnpm analytics catalog-crash`).** Six PyIceberg writers made exactly-once appends of 40 ranges each while the catalog container was **SIGKILLed 3 times** and restarted. Writers retried 989 times across 53 ranges. The result was 2,400 rows with 2,400 distinct ids, 240 snapshots (one per range), and exact per-shard watermarks (`exactlyOnce: true`).
 
+### File layout and analytics compaction (`pnpm lake layout 10000000 250000`)
+
+Same 10M events, same queries, measured through the counting S3 proxy:
+- **Before** — what continuous export produces: 40 appends of 250k rows, each split per day →
+  1,240 data files (857 MB), every file containing every team.
+- **Compaction** — per day partition, DuckDB reads the day's files, the wasm writer re-emits them
+  sorted by `(team_id, timestamp)`, ≤ 100k rows/file, 16k-row row groups, committed as one Iceberg
+  `replace` snapshot per day (DELETED/EXISTING manifest entries; `IcebergAppender.rewrite`): 31
+  commits, 130 s, 1,422 PUTs.
+- **Maintenance** — expire 70 snapshots, `remove-files` deleted 2,550 unreachable objects (871 MB),
+  leaving 120 data files (842 MB); 28.5 s, 8 Class A + 165 Class B on the catalog.
+- Query results were identical before, after compaction, and after maintenance. Median-team 30-day
+  trends: 83.1 MiB / 5,001 requests / 1.2 s → **2.4 MiB / 229 requests / 0.08 s**; biggest team:
+  83.1 MiB / 5,001 → 12.9 MiB / 553. Full table in [unit-economics.md](unit-economics.md).
+
+## Catalog lifecycle and auth additions
+
+- **Pointer-history reclamation** with per-object floor markers and the same
+  stale-publisher fencing as the DB (tested: a paused commit whose version was
+  reclaimed gets 409, never a silent commit).
+- **Transactional create**: `assert-create` commits (PyIceberg
+  `create_table_transaction`, staged create) create the table with all updates
+  in one pointer create; a second one conflicts.
+- **Revocation**: per-client `notBefore` and per-token (`jti`) revocation records
+  in the catalog store, cached ≤ 5 s per host (the revocation delay bound); a
+  client can revoke its own token (logout), admins any token or client. Already
+  vended storage credentials are **not** revoked: they stay valid until their
+  own expiry (R2 temporary credentials: `ttlSeconds`, default 900 s; dev-static
+  keys: until rotated).
+- **Scopes**: clients may be restricted to namespaces
+  (`CATALOG_CLIENTS=id:secret:role:ns1|ns2`); read < write < admin; query
+  leases and self-logout are read-level.
+- **Credential issuers** (`src/catalog/credentials.ts`), selected explicitly by
+  `CATALOG_VEND_MODE`; a misconfigured mode never falls back, and vended-credential
+  requests then get 503:
+  - `dev-static` (local RustFS/Miniflare) requires `CATALOG_DEV_ONLY=1`;
+  - `cloudflare-r2-temp` calls `POST /accounts/{account_id}/r2/temp-access-credentials`
+    with `{bucket, parentAccessKeyId, permission: object-read-only|object-read-write,
+    ttlSeconds, prefixes: [<table prefix>/]}` and returns
+    `s3.access-key-id/secret-access-key/session-token`. Field names and envelope
+    were checked against the current developers.cloudflare.com API reference and
+    temporary-credentials page (2026-11); tested only with mocked responses
+    (request shape, least privilege per role, error envelope, incomplete result,
+    network failure, bad scope). **Not live-verified.**
+- **Engine/admin endpoints** of the POC Worker require engine bearer tokens;
+  `/iceberg` requires catalog OAuth2 when configured, else an engine admin token;
+  test-fault routes require `TEST_HOOKS=1`.
+
+## Remaining limitations
+
+- Everything ran on local emulators and one RustFS container. The R2 temporary
+  credential issuer is unexercised against the real API.
+- Compaction of Iceberg data runs in Node (DuckDB reads the day's files); Workers
+  only export. Rewrites are per-day and single-writer by convention (concurrent
+  rewrites of the same files abort, they never double-delete).
+- Partitioning is `day` + sort clustering; no `bucket(team_id)` transform in
+  the TS appender.
+- Fresh queries download the pinned snapshot's pruned files in the Node query
+  layer (tests/tools); production would push the cold part to DuckDB's Iceberg
+  scan with the same lease/watermark contract.
+- Identity has no unmerge and no person properties.
+- Export lag is not used to throttle ingestion (the DB's own backpressure
+  applies); with eviction enabled, an export outage grows the DB tail.
+
+<details><summary>Earlier notes (pre-split)</summary>
+
 ## Gaps and caveats
 
 - The bulk tables bypass the engine. Only 1M events took the full engine → export → Iceberg path.
@@ -222,3 +367,5 @@ Version numbers are never reused, including across drop, re-create and rename, a
   - Query routing does not yet union the unexported engine tail.
   - There are no identity merges or person tables.
 - The cost figures above are projections from list prices and local operation counts. Latencies are local and approximate. Every component and the load generator share one machine.
+
+</details>

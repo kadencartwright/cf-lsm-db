@@ -44,6 +44,8 @@ export interface FixtureOptions {
   workerName?: string;
   /** Extra non-secret env passed to the stack. */
   env?: Record<string, string>;
+  /** Admin token to configure (default: random per fixture). */
+  token?: string;
   /** Additional tokens (name → {token, role}). */
   tokens?: Record<string, { token: string; role: "read" | "write" | "admin" }>;
 }
@@ -65,7 +67,7 @@ const sha = (t: string) => createHash("sha256").update(t).digest("hex");
 export async function startFixture(o: FixtureOptions): Promise<Fixture> {
   refuseCredentials(o.cwd ?? root);
   const cwd = o.cwd ?? root;
-  const token = `dev-${randomBytes(12).toString("hex")}`;
+  const token = o.token ?? `dev-${randomBytes(12).toString("hex")}`;
   const tokens = [{ name: "dev-admin", sha256: sha(token), role: "admin" }, ...Object.entries(o.tokens ?? {}).map(([name, t]) => ({ name, sha256: sha(t.token), role: t.role }))];
   const port = o.port ?? (await freePort());
   const home = join(localDir, "home");

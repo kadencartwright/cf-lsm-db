@@ -8,10 +8,10 @@
     "test": "pnpm test:unit && pnpm test:workers",
     "test:unit": "vitest run -c vitest.node.config.ts",
     "test:workers": "vitest run -c vitest.config.ts",
+    "demo": "node --import tsx scripts/demo.ts",
     "stack": "node --import tsx scripts/analytics.ts",
     "lake": "node --max-old-space-size=16384 --import tsx scripts/lake.ts",
-    "dev": "node --import tsx scripts/dev.ts",
-    "demo": "node --import tsx scripts/demo.ts"
+    "parquet-bench": "node --max-old-space-size=16384 --import tsx scripts/parquet-bench.ts"
   },
   "dependencies": {
     "@slate/lsm-r2-db": "workspace:*",

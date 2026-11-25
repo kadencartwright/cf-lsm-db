@@ -1,5 +1,11 @@
 # Architecture and decision notes
 
+> Module layout: this document describes **`packages/lsm-r2-db`**, the
+> application-agnostic database (`@slate/lsm-r2-db`). The Iceberg lake layer
+> (`packages/lake-iceberg`) and the product-analytics POC
+> (`apps/product-analytics-poc`) are separate modules built only on its public
+> API (§14); they are described in [analytics-iceberg.md](analytics-iceberg.md).
+
 This is a research prototype of an ordered key-value LSM in the style of
 SlateDB, built natively on Cloudflare primitives: one Durable Object (DO) owns
 each shard and is its single writer, immutable WAL/SST objects live in R2,
@@ -113,16 +119,21 @@ There are some deliberate costs:
   but neither would make progress. The single-instance guarantee of Durable
   Objects is what prevents that in normal operation.
 
-Commit slots are never deleted. If a stale slot were removed and recreated,
-create-if-absent would lose its fencing power. Metadata GC is future work. It
-needs a durable low-water mark that every writer and reader honors, plus a
-rule that no writer may target a slot below it. Until then the history grows
-by roughly 0.3–1 KB per commit.
+Commit slots below the head are only deleted behind the fenced history floor
+of §12: a removed slot could otherwise be recreated by a stale writer's
+create-if-absent. The floor (create-if-absent markers that only rise) plus the
+publisher's floor re-check after long unconfirmed periods restore that
+fencing; recovery and readers never look below the floor.
 
 ## 4. Recovery and head discovery
 
 `loadChain` performs these steps:
 
+0. **Read the history floor** (§12): one LIST of `floor/`. Commit slots and
+   checkpoints below the floor may be reclaimed or may hold a stale
+   publisher's garbage, so only checkpoints at or above the floor are
+   candidates. A floor without a valid checkpoint at or above it is
+   corruption.
 1. **Pick a checkpoint candidate.** Candidates come from the DO SQLite hint,
    then the mutable R2 `head` hint, then a listing of `ckpt/`. Every candidate
    is validated: `ckpt/<g>` must parse, and its `commitHash` must equal the
@@ -154,17 +165,19 @@ replay. Their absence never affects correctness.
   for at most 5 s. A seq that was never assigned fails at once with
   `SequenceNotReached` (409).
 - **Receipts.** Each receipt carries `{shard, seq, gen, epoch, requestId}`.
-- **Fixed-snapshot reads go through `SnapshotReader` in the API Worker.**
-  These do not involve the owner. The reader discovers the manifest the same
-  way recovery does. It caches the manifest for at most
-  `min(1 s, gcGraceMs/4)` and refreshes it by probing `commit/<gen+1>`. It
-  overlays the published but unflushed WAL tail, so snapshots newer than the
-  last flush are served from R2 alone.
+- **Fixed-snapshot and published reads go through `SnapshotReader`** (the
+  API Worker uses it; so can any reader-only client). Data never flows through
+  the owner. In **protected mode** (the default in the Worker) the reader takes
+  a persisted **reader lease** (§8a) from the owner, which hands over the exact
+  view at the lease generation (L0/L1 tables + WAL tail); the reader then reads
+  only R2. In **best-effort mode** (no lease port, R2-only) it folds the chain
+  itself, caches the manifest for at most `min(1 s, gcGraceMs/4)`, refreshes by
+  probing `commit/<gen+1>` (reloading from a checkpoint instead when its copy is
+  older than the history retention), and relies on `gcGraceMs`.
 - **Expired or released snapshots.** A snapshot that is absent or past
-  `expiresAt` fails with `SnapshotExpired` (410), and the client must open a
-  new one. Because the manifest cache is bounded, a released snapshot can stay
-  readable for up to that cache age. That window is shorter than the GC grace,
-  so the data it reads is still intact.
+  `expiresAt` when a read session opens fails with `SnapshotExpired` (410).
+  An open session keeps reading its leased view at the snapshot seq even if
+  the snapshot expires meanwhile: the leased files still contain the versions.
 - **Published reads.** `GET /v1/published/<shard>/kv/<key>?minSeq=` reads the
   latest published state from R2 without the owner, with bounded staleness.
 - **SST access.** One ranged GET reads the table tail (bloom + index + meta +
@@ -249,29 +262,51 @@ than the alarm already armed.
 
 ## 8. Garbage collection
 
-The owner runs GC in bounded passes. It never deletes `commit/` or `ckpt/`.
+The owner runs GC in bounded passes (`maxGcDeletes` per pass).
 
 1. **Retired objects** (flushed WALs, compacted inputs, expired receipt
-   segments) are deleted once they have been retired for `gcGraceMs`, unless
-   an active job pins them as inputs. The deletion is then recorded in the
-   chain (`gc{deleted}`). If deletion succeeds but recording does not, the
-   delete is repeated later, which is harmless.
-2. **Orphans** are unreferenced objects under `wal/`, `sst/` and `rcpt/` that
-   are older than `orphanGraceMs`. They are skipped if they are in-flight
-   uploads of this incarnation or outputs of a registered attempt of an active
-   job. These scans LIST, which is a Class A operation, so they run at most
-   once every `orphanScanIntervalMs`.
-
-**Reader safety rests on time.** The reader's manifest age is kept well below
-`gcGraceMs`. A reader that still hits a deleted file (tested with an
-artificially old manifest) refreshes its manifest and retries.
+   segments) record the generation `r` that retired them. Object `x` retired at
+   `r` is deleted only when **all** of these hold:
+   - no live reader lease (§8a) has `gen < r` — lease expiry is compared with
+     `expiresAt + clockSkewMs`;
+   - no in-flight owner read pins a view generation `< r` (owner reads register
+     their view generation in memory for their duration);
+   - no active compaction job uses it as an input;
+   - it has been retired for `gcGraceMs` (protection for best-effort,
+     lease-less readers only).
+   The deletion is then recorded in the chain (`gc{deleted}`).
+2. **Orphans** are unreferenced objects under `wal/`, `sst/` and `rcpt/` older
+   than `orphanGraceMs`, skipping in-flight uploads and registered attempt
+   outputs. Scans LIST (Class A), so they run at most every
+   `orphanScanIntervalMs`.
+3. **Commit/checkpoint history** is reclaimed separately, behind a fenced
+   floor (§12).
 
 **Snapshot safety comes from retention, not file pinning.** A snapshot keeps
-its versions alive inside whatever tables hold them.
+its versions alive inside whatever tables hold them. **Reader safety comes
+from leases**: a leased view's files are pinned until the lease expires.
 
-**Clock assumptions.** Grace periods compare the owner clock with R2 `uploaded`
-timestamps and with retire times recorded in the chain. Production needs
-explicit clock-skew margins.
+### 8a. Reader leases
+
+- `acquireReadLease({ttlMs, minSeq, minGen, shared})` commits
+  `leaseAdd{id, expiresAt}`; the lease records the generation and committed
+  seq of its view and is part of the folded state, so **it survives owner
+  crashes and replacement** (a new owner adopts every live lease from the
+  chain).
+- **Amortized:** shared grants reuse the newest shared lease while it has at
+  least `ttl/2` left and satisfies `minSeq`/`minGen` — one commit per ~`ttl/2`
+  regardless of read rate (measured: 10,000 reads over 10 minutes → 20 lease
+  commits, 0.002 Class A per read; dedicated leases cost 2 commits per read).
+  `renewReadLease` commits only when less than `ttl/2` remains.
+- **Expiry fails loudly.** A `ReadSession` checks its lease before every
+  object fetch, treating it as expired `clockSkewMs` early. If expired it
+  renews (when allowed) or throws `LeaseExpired` (410); an expired lease can
+  never be renewed. A missing object in a live leased view is reported as
+  corruption, never silently skipped. A long or paused read is therefore
+  either protected for its whole duration or fails and must reopen.
+- **Crashed readers** simply stop renewing; their leases expire and GC
+  proceeds. Clock assumption: skew between owner and readers is below
+  `clockSkewMs` (default 2 s).
 
 ## 9. Idempotency
 
@@ -312,3 +347,79 @@ cross-shard transactions and no global snapshot. Every `seq` is per shard.
 - **Process-level failures.** `pnpm test:e2e` runs `alchemy dev` and
   SIGKILLs the whole process group while writes are in flight. It then
   deletes the shard's DO SQLite files on disk and restarts the runtime.
+
+## 12. Metadata history reclamation (fenced floor)
+
+The commit chain grows by one object per commit. `reclaimHistory()` (run by
+`maintain()` every `historyGcEveryGens`) bounds it:
+
+1. Pick the newest durable checkpoint `C` above the current floor whose commit
+   record is older than `historyRetainMs + clockSkewMs` (the restore/audit
+   window; default 1 h).
+2. Create the floor marker `floor/<C>` with create-if-absent. Markers are never
+   overwritten; the floor is the largest marker, so it only rises (no CAS
+   needed).
+3. Delete `commit/` slots, checkpoints and older floor markers below `C`.
+
+What still needs history is all inside checkpoint `C`'s state: snapshots,
+reader leases, cursors, policies, live WAL/SST/receipt refs and jobs' inputs.
+Dedupe receipts live in WALs and receipt segments, not in history, so the
+R2-only recovery contract (including dedupe) is unchanged — tested by deleting
+DO state after reclamation.
+
+**Stale publishers.** A writer that stalls (or idles) and then creates slot
+`g` with create-if-absent could succeed on a *reclaimed* slot. Fencing: slot
+`g` was empty when the writer last confirmed the head (its last successful
+publish or load). Anyone else's record at `g` is newer than that moment, and a
+slot is reclaimed only once its record is older than `historyRetainMs`. So if
+the writer confirmed within `historyRetainMs − 2·clockSkewMs`, its create is
+genuine and needs no extra request (steady state: **zero** extra operations).
+Otherwise it LISTs `floor/` after `g` once; a marker above `g` means the
+create landed in reclaimed history, and the writer reports `Fenced` instead of
+acknowledging. The garbage slot is below the floor, so recovery never reads it
+and the next pass deletes it. Tested: a writer paused inside its commit while
+a new owner writes, checkpoints and reclaims; on release its create succeeds,
+it is fenced, and a fresh R2-only recovery never sees its write.
+
+Measured (`pnpm --filter @slate/lsm-r2-db lifecycle-bench`, 5,000 commits over
+83 simulated minutes, 1 h retention): reclamation deleted 1,363 objects for 6
+Class A + 59 Class B; recovery cost is unchanged (3 Class A, 5–6 Class B); a
+commit after 2 h idle cost 1 extra LIST.
+
+## 13. Consumer cursors and opt-in retention
+
+- **Cursors** (`registerCursor`, `consumerPlan`, `advanceCursor`,
+  `dropCursor`; `readChanges(store, plan)` reads the range straight from R2)
+  are durable, contiguous per-shard watermarks in the commit chain. A *pinning*
+  cursor makes compaction keep every version above it (`keepAbove`), so the
+  consumer sees each change, not just the newest value per key.
+  `changes({from, to, prefix})` reads a seq range from the owner's current
+  view including the unflushed tail.
+- **The DB never deletes data because a consumer processed it.** Live keys are
+  kept until explicitly deleted.
+- **Retention policies are opt-in** (`setRetentionPolicy({id, prefix,
+  cursor})`): compaction drops versions under `prefix` with
+  `seq ≤ min(cursor, every pinning cursor)` unless a live snapshot could see
+  them (`seq ≤ max snapshot seq`). Installation is validated against snapshots
+  created during the job. L1 tables are rewritten by retention compaction when
+  a cursor advances (`evictedThrough` prevents rework). Dedupe receipts are
+  independent of data and survive eviction.
+
+## 14. Module boundaries and hosts
+
+- `@slate/lsm-r2-db` exports: `ShardEngine`, `Database` (in-process
+  multi-shard facade), `SnapshotReader`/`ReadSession`/`LeasePort`,
+  `readChanges`, `runCompaction`, the `ObjectStore` interface with adapters
+  `R2Store` (`/adapters/r2`), `S3Store` (`/adapters/s3`), `MemStore`
+  (`/adapters/memory`), and the Cloudflare host (`/cloudflare`:
+  `ShardOwner`, `createSlateHandler({routes})`, `authenticate`,
+  `ownerLeasePort`, `consumeCompactions`). `hosts/rivet` hosts the same engine
+  on Rivet + S3.
+- It imports nothing from the lake or the app, has no analytics/Iceberg/DuckDB
+  dependency, and mentions no analytics identifiers.
+  `scripts/check-boundaries.ts` enforces this (and public-entry-only imports
+  everywhere) in `pnpm test`.
+- **Auth.** Every `/v1`, `/admin` and `/test` route requires a bearer token
+  whose SHA-256 is configured in `SLATE_API_TOKENS` (roles read < write <
+  admin; unset = everything refused). Test hooks additionally need
+  `TEST_HOOKS=1`, which only local fixtures and test configs set.

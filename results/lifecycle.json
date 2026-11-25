@@ -1,0 +1,68 @@
+{
+  "readerLeases_shared": {
+    "reads": 10000,
+    "simulatedMinutes": 10,
+    "leaseCommits": 20,
+    "leaseShares": 9980,
+    "writeCommits": 500,
+    "ownerClassA": 1036,
+    "leaseClassAPerRead": 0.002,
+    "note": "each lease commit = 1 create-if-absent commit slot (Class A); data reads are served by the reader's range cache"
+  },
+  "readerLeases_dedicated": {
+    "reads": 10000,
+    "simulatedMinutes": 10,
+    "leaseCommits": 20000,
+    "leaseShares": 0,
+    "writeCommits": 500,
+    "ownerClassA": 21640,
+    "leaseClassAPerRead": 2,
+    "note": "each lease commit = 1 create-if-absent commit slot (Class A); data reads are served by the reader's range cache"
+  },
+  "history": {
+    "writes": 5000,
+    "simulatedMinutes": 83,
+    "commitSlotsBefore": 5002,
+    "checkpointsBefore": 79,
+    "floor": 1344,
+    "deleted": 1363,
+    "commitSlotsAfter": 3660,
+    "reclaimCost": {
+      "classA": 6,
+      "classB": 59,
+      "deletes": 1363
+    },
+    "recoverBefore": {
+      "ms": 5.4,
+      "classA": 3,
+      "classB": 5,
+      "deletes": 0,
+      "replayed": 0
+    },
+    "recoverAfter": {
+      "ms": 6,
+      "classA": 3,
+      "classB": 6,
+      "deletes": 0,
+      "replayed": 1
+    },
+    "commitAfterLongIdle": {
+      "classA": 3,
+      "classB": 0,
+      "deletes": 0
+    },
+    "steadyStateCommit": {
+      "classA": 2,
+      "classB": 0,
+      "deletes": 0
+    },
+    "floorChecks": 1
+  },
+  "pinnedStorage": {
+    "leaseTtlMin": 30,
+    "bytesWhileLeased": 1190657,
+    "bytesAfterExpiry": 238132,
+    "retainedByLease": 952525,
+    "leaseId": "6b5e332033b23def"
+  }
+}

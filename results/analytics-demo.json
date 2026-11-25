@@ -1,0 +1,48 @@
+{
+  "ingest": {
+    "events": 20000,
+    "requests": 400,
+    "ms": 13382
+  },
+  "export": {
+    "total": 20000,
+    "snapshots": 25,
+    "dataFiles": 775,
+    "catchUpMs": 2783,
+    "shards": [
+      {
+        "shard": 0,
+        "lastSeq": 100,
+        "steps": 16
+      },
+      {
+        "shard": 1,
+        "lastSeq": 100,
+        "steps": 18
+      },
+      {
+        "shard": 2,
+        "lastSeq": 100,
+        "steps": 18
+      },
+      {
+        "shard": 3,
+        "lastSeq": 100,
+        "steps": 17
+      }
+    ]
+  },
+  "eviction": {
+    "eventKeysLeftPerTeam": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "pass": true
+}

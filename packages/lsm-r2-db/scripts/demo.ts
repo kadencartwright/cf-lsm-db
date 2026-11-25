@@ -8,7 +8,7 @@ import { type Fixture, startFixture, stopFixture } from "./local.ts";
 const external = process.argv.find((a) => a.startsWith("http"));
 let f: Fixture | null = null;
 const url = external ?? (f = await startFixture({ instance: `demo-${Date.now().toString(36)}` })).url;
-const c = new SlateClient(url);
+const c = new SlateClient(url, 5, f?.token ?? process.env.SLATE_TOKEN);
 const show = (label: string, v: unknown) => console.log(`${label.padEnd(44)} ${JSON.stringify(v)}`);
 try {
   const tag = Date.now().toString(36);

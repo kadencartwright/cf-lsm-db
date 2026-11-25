@@ -1,39 +1,37 @@
 # cloudflare-slate
 
-This is a local-only research prototype of a SlateDB-style ordered key-value
-LSM, built from Cloudflare primitives:
+A local-only research workspace with three distinct layers:
 
-- one Durable Object owns each shard and is its single writer;
-- immutable WAL and SST objects, plus numbered create-if-absent commit
-  records, live in R2;
-- an independent R2-only reader serves snapshot reads;
-- compaction runs as a bounded, idempotent Queue job.
+| module | what it is | depends on |
+|---|---|---|
+| [`packages/lsm-r2-db`](packages/lsm-r2-db) (`@slate/lsm-r2-db`) | **The database.** An application-agnostic, SlateDB-style ordered KV LSM whose only durable authority is an object store with create-if-absent (R2, S3, or memory). Single-writer shards, atomic idempotent batches, MVCC snapshots, lease-protected R2-direct readers, compaction, GC, fenced metadata-history reclamation, consumer cursors and opt-in retention. Adapters: R2, S3, memory. Hosts: Cloudflare (Durable Objects + Queues) and an in-process `Database`. | nothing in this repo |
+| [`packages/lake-iceberg`](packages/lake-iceberg) (`@slate/lake-iceberg`) | **Generic Apache Iceberg facilities.** A hand-rolled REST catalog (pointer chains in object storage; Worker/DO and Node hosts; OAuth2, revocation, namespace scopes, explicit credential issuers), Parquet writers (TypeScript and Rust→wasm), Avro manifests, an appender with rewrite (compaction) commits, snapshot expiry and file cleanup, and a generic DB-cursor → Iceberg exporter. | `@slate/lsm-r2-db` public API |
+| [`apps/product-analytics-poc`](apps/product-analytics-poc) (`@slate/product-analytics-poc`) | **A PostHog-style proof of concept** on top of both: event capture, continuous export coordinator, fresh queries (Iceberg ∪ DB tail), identity merges, tail eviction policy, layout/compaction benchmarks. Not a PostHog replacement; no UI. | both packages |
+| [`hosts/rivet`](hosts/rivet) (optional) | The same engine hosted as Rivet actors on a local Docker swarm with RustFS (S3). | `@slate/lsm-r2-db` |
 
-It is written in TypeScript. Infrastructure is defined with Alchemy (v2 beta).
-Process orchestration uses Effect, while the core algorithms are plain,
-independently testable TypeScript.
+Dependency direction is enforced: **POC → lake → DB**, and the DB imports nothing
+above it (`scripts/check-boundaries.ts`, run by `pnpm test`).
 
-> **Local emulation only.** Nothing here is deployed or deployable as-is. The
-> stack runs only under `alchemy dev` (workerd plus local R2/Queue/DO
-> simulators, `dev:`-prefixed local resource ids, a local state file) or the
-> Workers Vitest integration (Miniflare). No Cloudflare account or credentials
-> are needed or read. The launcher scrubs the environment, isolates `HOME`,
-> sets `CI=true`, and refuses to run if a `.env*` file is present.
-> `alchemy.run.ts` throws unless the local launcher started it. This is not a
-> production-ready database.
+> **Local emulation only.** Nothing is deployed or deployable as-is. Stacks run
+> only under `alchemy dev` (workerd plus local R2/Queue/DO simulators, local
+> state) or Miniflare via `@cloudflare/vitest-plugin`. No Cloudflare account or
+> credentials are needed or read: the launcher scrubs the environment, isolates
+> `HOME`, sets `CI=true`, refuses to run with a `.env*` file present, and every
+> `alchemy.run.ts` throws unless that launcher started it. `pnpm deploy` refuses.
+> The Cloudflare R2 temporary-credential issuer is exercised only against a
+> mocked API.
 
-Read [docs/architecture.md](docs/architecture.md) for the publication,
-fencing, recovery, snapshot, compaction and GC design. Measured numbers are in
-[docs/benchmark.md](docs/benchmark.md).
+Design: [docs/architecture.md](docs/architecture.md) (DB),
+[docs/analytics-iceberg.md](docs/analytics-iceberg.md) (lake + POC),
+[docs/unit-economics.md](docs/unit-economics.md) (costs). Measurements:
+[docs/benchmark.md](docs/benchmark.md), [docs/benchmark-parquet.md](docs/benchmark-parquet.md),
+[docs/rivet.md](docs/rivet.md), `results/*.json`.
 
-## Requirements and install
+## Install
 
-- Node 24+ and pnpm 11 on Linux or macOS. The e2e scripts use POSIX process
-  groups.
-- Dependency versions are pinned exactly, and `pnpm-lock.yaml` is committed.
+Node 24+, pnpm 11, Linux or macOS. Versions are pinned and `pnpm-lock.yaml` is committed.
 
 ```sh
-cd /home/agent/code/cloudflare-slate
 pnpm install --frozen-lockfile
 ```
 
@@ -41,160 +39,88 @@ pnpm install --frozen-lockfile
 
 | command | what it does |
 |---|---|
-| `pnpm typecheck` | `tsc` over src, tests, scripts and the Alchemy stack |
-| `pnpm test:unit` | Node: codecs (varint/CRC/SST/Bloom/WAL), commit-chain fold and checkpoint validation, retention rules, and a 12-seed randomized model on an in-memory store |
-| `pnpm test:workers` | workerd via `@cloudflare/vitest-plugin`: real emulated DO (SQLite), R2 and Queue. Covers the API, the decisive DO-state-loss recovery, crash points, lost acks, fencing, compaction via Queue (including duplicate delivery), alarms, GC/snapshot interleavings, backpressure, and the randomized model against emulated R2 |
-| `pnpm test` | typecheck + unit + workers |
-| `pnpm test:e2e` | process-level acceptance under `alchemy dev`: write batches, SIGKILL the runtime mid-write, delete only the test shard's DO SQLite files on disk, restart, verify. Writes `results/e2e-recovery.json` |
-| `pnpm verify` | `pnpm test && pnpm test:e2e` |
-| `pnpm dev` | persistent local fixture (instance `dev`) at http://127.0.0.1:1337. Emulator state persists in `.alchemy/local` |
-| `pnpm demo` | runnable client example against a temporary fixture. Use `pnpm demo -- http://127.0.0.1:1337` to run it against `pnpm dev` |
-| `pnpm restart-check [-- erase]` | stop and restart the persistent `dev` fixture and verify recovery. `erase` also deletes that shard's DO SQLite while the fixture is stopped. Stop `pnpm dev` first |
-| `pnpm bench [-- quick]` | load and operation-count experiment across batching/flush/block settings. Writes `results/bench.{json,md}` |
-| `pnpm analytics up` / `down` | local analytics stack: RustFS, the TypeScript Iceberg REST catalog (OAuth2 + vending) and a Python container used only for interop checks |
-| `pnpm lake e2e [n]` / `bulk <table> <n>` / `query <table>` | the **zero-Python** analytics data path: engine ingest, TypeScript Parquet/Iceberg export (exactly-once), DuckDB (Node) queries. See [docs/analytics-iceberg.md](docs/analytics-iceberg.md) |
-| `pnpm analytics auth-check <table>` / `catalog-crash` | PyIceberg interop checks against our catalog (roles, vending, SIGKILL under concurrent commits) |
-| `pnpm rivet:up` / `rivet:bench` / `rivet:max` / `rivet:down`, `pnpm s3-check` | Rivet + RustFS variant and the RustFS CAS check (see [docs/rivet.md](docs/rivet.md)) |
-| `pnpm reset` | delete all local emulator state (`.alchemy`, `.local`) |
+| `pnpm test` | typecheck the workspace, module-boundary check (+ its tests), then every package's tests |
+| `pnpm test:db` / `test:lake` / `test:analytics` | one layer's tests (Node unit + workerd) |
+| **engine only** (`pnpm --filter @slate/lsm-r2-db …`) | needs no RustFS, DuckDB, Python, catalog or Parquet codec |
+| `… dev` | persistent engine-only stack at http://127.0.0.1:1337 (prints a local dev admin token) |
+| `… demo` | client demo against a temporary engine stack (or `SLATE_TOKEN=… pnpm … demo -- <url>`) |
+| `… example` | the non-analytics consumer: a document store with a secondary index on `Database` |
+| `… test:e2e` | process-level recovery: SIGKILL the runtime mid-write, delete DO SQLite, restart, verify |
+| `… lifecycle-bench` | lease / history-reclamation / recovery / pinned-storage overheads → `results/lifecycle.json` |
+| `… bench`, `max-throughput`, `restart-check`, `s3-check` | earlier engine experiments |
+| **analytics POC** (`pnpm --filter @slate/product-analytics-poc …`) | |
+| `… demo` | analytics Alchemy stack: capture over HTTP, automatic export to Iceberg (no manual call), exactly-once check, tail eviction, auth refusal → `results/analytics-demo.json` |
+| `… stack up` / `down` | local RustFS + the TS Iceberg catalog (Node host) + a Python container used only for PyIceberg interop checks |
+| `… lake e2e [n]` / `bulk <table> <n>` / `query <table>` / `layout [n] [batch]` | zero-Python data path on RustFS; `layout` = small-file export layout → clustered compaction → maintenance, with before/after query bytes and requests |
+| `… parquet-bench` | TS vs Rust→wasm Parquet writers |
+| **lake** (`pnpm --filter @slate/lake-iceberg …`) `wasm:build` | rebuild the Rust→wasm Parquet writer |
+| **rivet** (`pnpm --filter @slate/lsm-r2-db-rivet-host …`) `up` / `bench` / `max` / `down` | optional Rivet host |
 
-Tests and benchmarks create their own isolated fixtures (`alchemy dev
---stage local-<instance>`, with distinct worker, bucket and queue names), so
-they never touch the `dev` fixture or each other. Do not run the benchmark at
-the same time as other CPU-heavy jobs.
+## Public engine API (summary)
 
-### Demo against a persistent fixture
+```ts
+import { Database, MemStore, ShardEngine, SnapshotReader, readChanges, utf8 } from "@slate/lsm-r2-db";
+import { R2Store } from "@slate/lsm-r2-db/adapters/r2";      // or /adapters/s3, /adapters/memory
+import { createSlateHandler, ShardOwner } from "@slate/lsm-r2-db/cloudflare";
 
-```sh
-pnpm dev                                   # terminal 1
-pnpm demo -- http://127.0.0.1:1337         # terminal 2
-curl -X PUT --data-binary 'hello' http://127.0.0.1:1337/v1/kv/notes/1
-curl 'http://127.0.0.1:1337/v1/kv/notes/1'
-curl 'http://127.0.0.1:1337/v1/scan?prefix=notes/'
+const db = await Database.open({ store: new MemStore(), shards: 4 });
+await db.write([{ kind: "put", key: utf8("users/doc/1"), value: utf8("{}") }], "req-1"); // atomic, idempotent
+await db.get(utf8("users/doc/1"), minSeq);                    // read-your-writes via receipts
+await db.scanPrefix(utf8("users/doc/"), { limit: 100 });      // ordered, one consistent seq
+const snap = await db.snapshot(shard, ttlMs);                 // durable snapshot lease
+const s = await db.openRead(shard, { snapshotId: snap.id });  // leased R2-direct read session
+// ShardEngine (per shard): write/get/scan, createSnapshot/renew/release,
+//   acquireReadLease/renewReadLease/releaseReadLease, registerCursor/consumerPlan/advanceCursor/dropCursor,
+//   changes({from,to,prefix}), setRetentionPolicy/dropRetentionPolicy (opt-in),
+//   flush/checkpointNow/planCompaction/installCompaction/gc/reclaimHistory/maintain, status
 ```
 
-To restart: press Ctrl-C and run `pnpm dev` again. The R2 data, DO SQLite and
-the Alchemy local state survive in `.alchemy/`. Recovery uses R2 only. The
-SQLite hint is optional.
-
-## HTTP API (API Worker)
-
-Keys and values are UTF-8 by default. Add `?enc=base64`, or `"enc":"base64"`
-in a batch body, for binary data. The routing segment is the part of the key
-before the first `/`. Static routing maps `FNV-1a(segment) mod 4` to a shard.
-
-| method & path | semantics |
-|---|---|
-| `POST /v1/batch` `{ops:[{op:"put",key,value}\|{op:"delete",key}], requestId?}` | Atomic single-shard batch. Returns a receipt `{shard, seq, gen, epoch, requestId, deduplicated}`. A batch that spans shards returns 400 |
-| `PUT/DELETE /v1/kv/<key>` (header `Idempotency-Key` optional) | single-key write |
-| `GET /v1/kv/<key>?minSeq=` | Current read through the owner. `minSeq` waits until that seq is published (read-your-writes) |
-| `GET /v1/scan?prefix=\|start=&end=&limit=&after=&minSeq=` | Ordered range or prefix scan at one consistent seq. Use `nextAfter` to page; each page is a new view unless you use a snapshot |
-| `POST /v1/snapshots {shard, ttlMs}` | Durable snapshot lease at the current committed seq, recorded in the R2 chain |
-| `POST /v1/snapshots/<shard>/<id>/renew`, `DELETE /v1/snapshots/<shard>/<id>` | renew or release a lease |
-| `GET /v1/snapshots/<shard>/<id>/kv/<key>`, `…/scan?…` | Fixed-snapshot read through the independent reader (R2 only, no DO). Returns 410 `SnapshotExpired` once the lease has expired or been released |
-| `GET /v1/published/<shard>/kv/<key>?minSeq=` | latest published state from R2, with bounded staleness |
-| `GET /v1/route?key=` | which shard a key routes to |
-| `GET /admin/<shard>/status`, `POST /admin/<shard>/{flush,compact,gc,checkpoint,maintain,reset-counters}`, `GET/DELETE /admin/reader` | operations and instrumentation (unauthenticated: local-only) |
-| `/test/<shard>/…` | test hooks (fault rules, clock offset, restart, erase local DO state). Enabled only when `TEST_HOOKS=1` |
-
-Error codes:
-
-| code | meaning |
-|---|---|
-| 400 `InvalidRequest` | malformed or invalid request |
-| 422 `IdempotencyKeyReused` | same `requestId`, different contents |
-| 503 `Backpressure` | write buffers full |
-| 503 `Fenced` / `Ambiguous` / `Crashed` | retry with the same `requestId` |
-| 409 `SequenceNotReached` | the requested `minSeq` is not available |
-| 410 `SnapshotExpired` | the snapshot lease is gone |
+Cloudflare hosts compose `createSlateHandler({ routes })` and export `ShardOwner`;
+the engine API (`/v1/batch`, `/v1/kv/<key>`, `/v1/scan`, `/v1/snapshots`, `/v1/leases`,
+`/v1/changes`, `/v1/published`, `/admin/<shard>/…`) requires a bearer token whose
+SHA-256 is listed in `SLATE_API_TOKENS` (roles read < write < admin; unset = all
+refused). `/test/…` hooks additionally require `TEST_HOOKS=1`.
 
 ## Guarantees (as implemented and tested locally)
 
-- **Durability.** A write is acknowledged only after its WAL object exists in
-  R2 and the next numbered commit record referencing it has been created
-  conditionally (If-None-Match:\*). Every acknowledged write, deletion,
-  snapshot lease and dedupe receipt can be recovered from R2 alone. DO SQLite
-  holds only a shard-binding row and a checkpoint hint, and there are 0 SQLite
-  writes per mutation.
-- **Atomicity and ordering are per shard only.** Within a shard, batches are
-  atomic and totally ordered by `seq`. There are no cross-shard transactions
-  and no global snapshot.
-- **MVCC.**
-  - Snapshot leases (`ttlMs`, up to 24 h) pin versions through compaction.
-  - Snapshot reads are stable across flushes, compactions and GC.
-  - Reads of an expired or released snapshot fail explicitly.
-  - Released snapshots may stay readable for up to the reader's manifest cache
-    age, which is at most 1 s.
-- **Idempotency.**
-  - Within `dedupeWindowMs` (10 minutes by default, measured from the original
-    commit), a retry with the same `requestId` and contents returns the
-    original receipt, even across crashes and DO-state loss.
-  - The same `requestId` with different contents fails.
-  - A retry after the window may be applied again.
-- **Session consistency.** Every receipt carries `{shard, seq}`, and
-  `minSeq` enforces read-your-writes on the owner or on the published reader.
-- **Fencing.** Each new incarnation claims an epoch through the commit chain.
-  A stale writer cannot publish after a takeover. It observes `Fenced` and
-  stops.
-
-## Configuration
-
-Set `SLATE_CONFIG` (JSON, merged over `defaultConfig` in
-`src/core/types.ts`) to change any engine setting. The main ones:
-
-| group | settings |
-|---|---|
-| SST layout | `blockBytes`, `tableBytes`, `bloomBitsPerKey` |
-| group commit | `groupBytes`, `groupDelayMs`, `pipelineDepth` |
-| buffers and flush | `maxPendingBytes`, `flushBytes`, `maxUnflushedBytes`, `backpressureWaitMs`, `idleFlushMs` |
-| checkpoints and dedupe | `checkpointEvery`, `dedupeWindowMs` |
-| compaction | `l0CompactTrigger`, `maxCompactionInputBytes`, `compactionReadaheadBytes`, `jobLeaseMs` |
-| GC | `gcGraceMs`, `orphanGraceMs`, `orphanScanIntervalMs`, `maxGcDeletes` |
-| snapshots | `defaultSnapshotTtlMs`, `maxSnapshotTtlMs` |
-| cache | `cacheBytes` |
-| limits | `maxKeyBytes`, `maxValueBytes`, `maxBatchBytes`, `maxBatchOps` |
-
-The scripts pass `SLATE_CONFIG` through the Alchemy stack. The Vitest workers
-pool uses the smaller sizes in `vitest.config.ts`.
+- **Durability (R2-authoritative).** A write is acknowledged only after its WAL
+  object exists and the next numbered commit record was created with
+  create-if-absent. Everything acknowledged — data, deletions, snapshot and
+  reader leases, cursors, policies, dedupe receipts — is recoverable from the
+  object store alone; DO SQLite holds only a binding row and a checkpoint hint
+  (0 SQLite writes per mutation).
+- **Per-shard atomicity and order;** no cross-shard transactions, no global snapshot.
+- **MVCC and readers.** Snapshot leases pin versions through compaction; reader
+  leases pin a view's files through GC. A long or paused read stays protected
+  (auto-renewing) or fails with `LeaseExpired` and must reopen — never a silent
+  partial view. Leases survive owner replacement.
+- **Idempotency** within `dedupeWindowMs`, across crashes and DO-state loss.
+- **Fencing.** Owner epochs via the commit chain; metadata history is reclaimed
+  behind a create-if-absent floor, and a stalled publisher that lands in
+  reclaimed history is fenced instead of acknowledged.
+- **Data retention.** Live keys are kept until explicitly deleted. Consumer
+  cursors never cause deletion; only an explicitly installed retention policy
+  evicts (and never what a live snapshot or an unread cursor needs).
 
 ## Layout
 
 ```
-alchemy.run.ts        Alchemy stack (R2 bucket, Queue + consumer, DO namespace, API Worker); local-dev only
-infra/topology.ts     shared binding names used by both alchemy.run.ts and vitest.config.ts
-src/worker.ts         API Worker (HTTP routes, independent snapshot reader, queue handler)
-src/shard-owner.ts    ShardOwner Durable Object + compaction queue consumer
-src/core/             platform-agnostic engine: bytes, sst, log (WAL/receipts), manifest (chain/fold/checkpoints),
-                      memtable, merge (MVCC/retention), tables (ranged reads/cache), view, engine, reader, compactor, store
-src/client.ts         typed HTTP client used by the scripts
-scripts/              local.ts (Effect-managed alchemy dev fixtures), dev, demo, restart, e2e-recovery, bench
-test/unit/            Node tests; test/workers/ workerd integration tests; test/support/model.ts reference model
-docs/                 architecture.md, benchmark.md; results/ = latest measured outputs
+packages/lsm-r2-db/    src/core (engine), src/adapters (r2, s3, memory), src/cloudflare (ShardOwner, API, auth),
+                       src/database.ts, src/client.ts, alchemy.run.ts (engine-only stack), examples/, scripts/, test/
+packages/lake-iceberg/ src/catalog (core, worker, server, credentials, config), iceberg.ts, export.ts, parquet*.ts,
+                       avro.ts, rest.ts, wasm-parquet-writer/ (Rust), test/
+apps/product-analytics-poc/  src (schema, events, exporter, coordinator, fresh-query, identity, worker),
+                       alchemy.run.ts (analytics stack), scripts (demo, lake, analytics, parquet-bench), py/ (interop only), test/
+hosts/rivet/           optional Rivet + RustFS host
+scripts/check-boundaries.ts   module-boundary enforcement;  docs/, results/
 ```
 
-## Limitations and remaining gaps
+## Limitations
 
-- **Local emulation only.** Fault tests inject failures with an explicit
-  `FaultStore` wrapped around the real emulated binding. They do not prove
-  behavior under real partitions, real R2 latency or real DO
-  duplicate-instance behavior. Benchmarks are local and are not production
-  predictions.
-- **Commit and checkpoint history is never deleted.** This keeps fencing
-  sound. Metadata GC needs a durable low-water-mark protocol and is not
-  designed here.
-- **Compaction is simple.** It merges the oldest L0 tables into one L1
-  sorted run, one job per shard at a time, and its inputs are capped. It does
-  not do multi-level leveling, subcompactions or tiered sizing. Flush runs
-  inside the owner, in the background.
-- **GC relies on time.** Reader safety uses time-based grace (reader manifest
-  age < `gcGraceMs`) plus a refresh-on-missing-object retry, not explicit
-  per-reader leases. Grace periods assume roughly synchronized clocks.
-- **Each owner cold start claims a new epoch.** That costs one Class A PUT
-  plus recovery reads.
-- **Job state is in memory.** After an owner restart, in-flight compaction
-  attempts become stale and are re-planned. This is by design: their tokens
-  belong to the old epoch.
-- **There is no DO-journal fast-ack mode** (see architecture §1).
-- **No auth, multi-tenancy or quotas.** The admin and test endpoints are
-  unauthenticated. Static routing cannot reshard.
-- **Values are buffered.** Values are capped at 256 KiB, batches at 1 MiB and
-  1000 ops. A flush builds its SST in memory, bounded by `maxUnflushedBytes`.
+See the "Remaining limitations" sections in [docs/analytics-iceberg.md](docs/analytics-iceberg.md)
+and [docs/unit-economics.md](docs/unit-economics.md). In short: everything is
+local emulation (fault tests inject failures; no real R2 latency, partitions or
+DO duplicate-instance behavior); the Cloudflare credential issuer is verified
+against the documented API shape with mocks only; compaction is a simple
+L0→L1 scheme; static routing cannot reshard; fresh queries cut each shard
+independently (no global snapshot).

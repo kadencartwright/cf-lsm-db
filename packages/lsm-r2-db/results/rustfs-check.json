@@ -1,0 +1,58 @@
+{
+  "image": "rustfs/rustfs:1.0.6",
+  "image_id": "sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a",
+  "casRace": {
+    "keys": 500,
+    "racersPerKey": 64,
+    "violations": 0
+  },
+  "semantics": "PASS",
+  "model": [
+    {
+      "seed": 101,
+      "steps": 200,
+      "writes": 198,
+      "reads": 24,
+      "scans": 12,
+      "snapshotReads": 12,
+      "restarts": 13,
+      "flushes": 16,
+      "compactions": 8,
+      "duplicateCompactions": 2,
+      "gcDeleted": 91,
+      "dedupRetries": 19,
+      "expiredSnapshotChecks": 0
+    },
+    {
+      "seed": 202,
+      "steps": 200,
+      "writes": 209,
+      "reads": 32,
+      "scans": 10,
+      "snapshotReads": 13,
+      "restarts": 10,
+      "flushes": 15,
+      "compactions": 5,
+      "duplicateCompactions": 1,
+      "gcDeleted": 167,
+      "dedupRetries": 12,
+      "expiredSnapshotChecks": 0
+    },
+    {
+      "seed": 303,
+      "steps": 200,
+      "writes": 154,
+      "reads": 32,
+      "scans": 20,
+      "snapshotReads": 9,
+      "restarts": 11,
+      "flushes": 14,
+      "compactions": 5,
+      "duplicateCompactions": 3,
+      "gcDeleted": 125,
+      "dedupRetries": 22,
+      "expiredSnapshotChecks": 0
+    }
+  ],
+  "result": "PASS"
+}

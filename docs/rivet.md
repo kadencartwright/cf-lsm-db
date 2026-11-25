@@ -2,12 +2,12 @@
 
 This variant runs the same `ShardEngine` inside Rivet Durable Objects (`@alchemy.run/rivet` 2.0.0-beta.87, `rivetdev/engine:3.0.0`) on this machine's Docker swarm. RustFS 1.0.6 is the S3 store, accessed through `src/core/s3store.ts`.
 
-- Commands: `pnpm rivet:up -- nodes=N [storage=tmpfs]`, then `pnpm rivet:bench`, `pnpm rivet:max`, and `pnpm rivet:down`.
+- Commands (optional host, `hosts/rivet`): `pnpm --filter @slate/lsm-r2-db-rivet-host up -- nodes=N [storage=tmpfs]`, then `… bench`, `… max`, and `… down`. The host imports only `@slate/lsm-r2-db` (+ `/adapters/s3`).
 - Compaction runs in-process on the owner node. Rivet has no Queues.
 - The load generator runs inside the swarm overlay network. No ports are published, apart from the Rivet engine's own deploy port.
 - Measured on an AMD Ryzen 9 8945HS (16 threads), with every component on one machine. These numbers are local only. They are not production estimates.
 
-## RustFS conditional writes (`pnpm s3-check`, `results/rustfs-check.json`)
+## RustFS conditional writes (`pnpm --filter @slate/lsm-r2-db s3-check`, `results/rustfs-check.json`)
 
 - Concurrent `If-None-Match: *` races: 500 keys with 64 writers each, and 0 violations. Earlier CLI and raw tests (1,000×64, plus 256 KiB bodies) also had 0 violations.
 - `If-Match` CAS works.

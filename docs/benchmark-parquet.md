@@ -1,6 +1,6 @@
 # Parquet writer: TypeScript vs Rust→wasm
 
-To reproduce, run `pnpm parquet-bench` (raw results are in `results/parquet-bench.json`). To rebuild the wasm module, run `pnpm wasm:build`; it needs `rustup target add wasm32-unknown-unknown` and clang plus llvm-ar, which compile libzstd to wasm.
+To reproduce, run `pnpm --filter @slate/product-analytics-poc parquet-bench` (it uses the POC's event generator; raw results are in `results/parquet-bench.json`). To rebuild the wasm module (it lives in the lake package), run `pnpm --filter @slate/lake-iceberg wasm:build`; it needs `rustup target add wasm32-unknown-unknown` and clang plus llvm-ar, which compile libzstd to wasm.
 
 ## Setup
 
@@ -46,7 +46,7 @@ The setup is the same: 16,384-row row groups and the same codecs. Each number is
 
 ## Decision and trade-offs
 
-- **The default writer is Rust→wasm + zstd level 3** (`src/lake/parquet-wasm.ts`, `wasmWriter`). It is used by `pnpm lake` and by the shard Durable Object export, where workerd imports it as a compiled wasm module and the tests pass. The TypeScript writer stays as a dependency-free fallback (`--writer=ts`).
+- **The default writer is Rust→wasm + zstd level 3** (`packages/lake-iceberg/src/parquet-wasm.ts`, `wasmWriter`). It is used by `pnpm lake` and by the POC's ExportCoordinator Durable Object, where workerd imports it as a compiled wasm module (workerd tests and the `alchemy dev` demo pass). A zero-length string-buffer trap (a single empty string in a file) was found by the coordinator tests and fixed in `lib.rs`; regression test in `test/unit/lake.test.ts`. The TypeScript writer stays as a dependency-free fallback (`--writer=ts`).
 - **Size.** The wasm module is 1.36 MB (wasm-opt -O3), well within Workers' script limits.
 - **Memory.** A Worker or DO has 128 MB. An export holds a file's rows in JS memory plus a copy in wasm memory, so exports inside a DO must stay bounded (`maxSeqs` / `maxRowsPerFile`, about 100k rows of this schema per file). Large backfills belong in Node or a container.
 - **Lost metadata.** With the wasm writer, Iceberg `column_sizes` and `split_offsets` are omitted (both are optional) until the Rust side returns its footer metadata.

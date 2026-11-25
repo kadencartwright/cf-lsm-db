@@ -27,7 +27,8 @@
     "bench": "node --import tsx scripts/bench.ts",
     "max-throughput": "node --import tsx scripts/max-throughput.ts",
     "s3-check": "node --import tsx scripts/s3-cas-check.ts",
-    "reset": "node -e \"for (const d of ['.alchemy','.local']) require('fs').rmSync(d,{recursive:true,force:true})\""
+    "reset": "node -e \"for (const d of ['.alchemy','.local']) require('fs').rmSync(d,{recursive:true,force:true})\"",
+    "lifecycle-bench": "node --import tsx scripts/lifecycle-bench.ts"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",

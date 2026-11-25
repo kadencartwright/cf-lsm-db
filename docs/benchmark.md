@@ -1,7 +1,7 @@
 # Benchmark and operation-count report
 
 Raw data is in `results/bench.json` and the generated table in
-`results/bench.md`. To reproduce, run `pnpm bench`, or `pnpm bench -- quick`
+`results/bench.md`. To reproduce, run `pnpm --filter @slate/lsm-r2-db bench`, or `… bench -- quick`
 for a smaller N. Each configuration runs in its own `alchemy dev` fixture.
 
 ## A. Measured locally (emulated; this machine only)
@@ -138,7 +138,7 @@ remain. This baseline avoids that cost.
   them. These numbers do not validate R2's production conditional-write
   behavior.
 
-## D. Saturation sweep (`pnpm max-throughput`, measured locally)
+## D. Saturation sweep (`pnpm --filter @slate/lsm-r2-db max-throughput`, measured locally)
 
 Closed-loop clients; 4 s measured window per cell (0.5 s warm-up); concurrency raised until two steps add < 5%. Raw: `results/max-throughput.json`.
 

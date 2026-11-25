@@ -69,7 +69,7 @@ async function duck(): Promise<{ c: DuckDBConnection; stats: { requests: number;
 }
 const rowsOf = async (c: DuckDBConnection, sql: string) => (await c.runAndReadAll(sql)).getRows();
 
-async function query(table: string) {
+async function query(table: string, label = `query_${table}`) {
   const { c, stats, close } = await duck();
   const T = `lake.analytics.${table}`;
   const [[total, , end]] = (await rowsOf(c, `SELECT count(*), min(timestamp), max(timestamp)::VARCHAR FROM ${T}`)) as any[];
@@ -108,8 +108,9 @@ async function query(table: string) {
     for (const o of p.objects) o.key.includes("/data/") ? (size.dataFiles++, (size.dataBytes += o.size)) : (size.metadataFiles++, (size.metadataBytes += o.size));
     cursor = p.cursor;
   } while (cursor);
-  results[`query_${table}`] = { rows: Number(total), size, queries: out, engine: "DuckDB 1.5.6 via @duckdb/node-api (no Python)" };
+  results[label] = { rows: Number(total), size, queries: out, engine: "DuckDB 1.5.6 via @duckdb/node-api (no Python)" };
   save();
+  return results[label];
   console.error(`== ${table}: ${total} rows, ${size.dataFiles} data files, ${(size.dataBytes / 2 ** 20).toFixed(1)} MiB data`);
 }
 
@@ -233,9 +234,93 @@ async function bulk(table: string, n: number) {
   save();
 }
 
+// ---------------- layout: continuous-export small files → clustered compaction → maintenance ----------------
+const adminCatalog = () => new RestCatalogClient(CATALOG, { clientId: "admin", clientSecret: "admin-secret" });
+async function catalogS3Counts() {
+  return ((await (await fetch(`${CATALOG}/__stats`)).json()) as { s3: { classA: number; classB: number; get: number; put: number; list: number; delete: number } }).s3;
+}
+async function tableSize(table: string) {
+  const size = { dataFiles: 0, dataBytes: 0, metadataFiles: 0, metadataBytes: 0 };
+  let cursor: string | undefined;
+  do {
+    const p = await s3("warehouse").list(`analytics/${table}/`, { cursor });
+    for (const o of p.objects) o.key.includes("/data/") ? (size.dataFiles++, (size.dataBytes += o.size)) : (size.metadataFiles++, (size.metadataBytes += o.size));
+    cursor = p.cursor;
+  } while (cursor);
+  return size;
+}
+async function layout(n: number, batch: number) {
+  const table = `layout_${Date.now().toString(36)}`;
+  await createEventsTable(table);
+  const writes = new CountingStore(s3("warehouse"));
+  const app = new IcebergAppender(writes, keyFor, exporterCatalog(), "analytics", table);
+  // BEFORE: what continuous export produces — one append per export batch, each split by day.
+  const t0 = performance.now();
+  const gen = events(n, 42);
+  let done = 0;
+  let appends = 0;
+  while (done < n) {
+    const m = Math.min(batch, n - done);
+    const rows = [];
+    for (let i = 0; i < m; i++) rows.push({ ...gen.next().value!, _shard: 0, _seq: done + i + 1 });
+    await app.append(toColumns(rows), { sortBy: EVENTS_SORT, writer: WRITER, rowGroupRows: 16_384, snapshotProperties: { "slate.shard": "0", "slate.seq_from": String(done + 1), "slate.seq_to": String(done + m) } });
+    done += m;
+    appends++;
+    if (appends % 10 === 0) console.error(JSON.stringify({ written: done, s: +((performance.now() - t0) / 1000).toFixed(1) }));
+  }
+  const before = { appends, seconds: +((performance.now() - t0) / 1000).toFixed(1), size: await tableSize(table), writeRequests: { ...writes.counts } };
+  console.error("before", JSON.stringify(before));
+  const qBefore = await query(table, `layout_before_${table}`);
+  // COMPACT: per day partition, DuckDB reads the day's files, our writer emits team-clustered
+  // files (sorted by team_id, timestamp; ≤ 100k rows/file; 16k-row row groups); one replace commit per day.
+  writes.reset();
+  const t1 = performance.now();
+  const md = (await exporterCatalog().loadTable("analytics", table))!.metadata;
+  const live = await app.liveFiles(md);
+  const byDay = new Map<string, string[]>();
+  for (const f of live) {
+    const k = JSON.stringify(f.partition);
+    byDay.set(k, [...(byDay.get(k) ?? []), f.path]);
+  }
+  const db = await DuckDBInstance.create(":memory:", { threads: "8" });
+  const c = await db.connect();
+  await c.run("LOAD httpfs;");
+  await c.run(`CREATE SECRET s3 (TYPE S3, KEY_ID 'slatelocal', SECRET 'slatelocalsecret', ENDPOINT '127.0.0.1:${S3_PORT}', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1')`);
+  let compactRead = 0;
+  let commits = 0;
+  for (const [, paths] of byDay) {
+    const rows = (await c.runAndReadAll(`SELECT uuid, team_id, event, distinct_id, epoch_us(timestamp), session_id, browser, os, country, current_url, properties, _shard, _seq FROM read_parquet([${paths.map((p) => `'${p}'`).join(",")}]) ORDER BY team_id, timestamp`)).getRows();
+    compactRead += rows.length;
+    const names = ["uuid", "team_id", "event", "distinct_id", "timestamp", "session_id", "browser", "os", "country", "current_url", "properties", "_shard", "_seq"];
+    const cols: Record<string, (string | number | null)[]> = {};
+    names.forEach((nm, j) => (cols[nm] = rows.map((r) => (typeof r[j] === "bigint" ? Number(r[j]) : (r[j] as string | number | null)))));
+    await app.rewrite(paths, cols, { sortBy: EVENTS_SORT, writer: WRITER, rowGroupRows: 16_384, maxRowsPerFile: 100_000 });
+    commits++;
+  }
+  const compaction = { days: byDay.size, rowsRewritten: compactRead, commits, seconds: +((performance.now() - t1) / 1000).toFixed(1), writeRequests: { ...writes.counts }, sizeBeforeCleanup: await tableSize(table) };
+  console.error("compaction", JSON.stringify(compaction));
+  const qAfter = await query(table, `layout_after_${table}`);
+  // MAINTENANCE: expire the pre-compaction snapshots, then delete unreachable files + orphan metadata.
+  const s0 = await catalogS3Counts();
+  const t2 = performance.now();
+  const admin = adminCatalog();
+  const exp = await admin.request("POST", "/slate/maintenance", { op: "expire-snapshots", namespace: "analytics", table, maxSnapshotAgeMs: 0, minSnapshotsToKeep: 1 });
+  const rm = await admin.request("POST", "/slate/maintenance", { op: "remove-files", namespace: "analytics", table, graceMs: 0 });
+  const om = await admin.request("POST", "/slate/maintenance", { op: "orphan-metadata", namespace: "analytics", table, graceMs: 0 });
+  const rp = await admin.request("POST", "/slate/maintenance", { op: "reclaim-pointers", namespace: "analytics", table });
+  const s1 = await catalogS3Counts();
+  const maintenance = { expire: exp.json, removeFiles: rm.json, orphanMetadata: om.json, reclaimPointers: rp.json, seconds: +((performance.now() - t2) / 1000).toFixed(1), catalogS3: { classA: s1.classA - s0.classA, classB: s1.classB - s0.classB, deletes: s1.delete - s0.delete }, sizeAfter: await tableSize(table) };
+  console.error("maintenance", JSON.stringify(maintenance));
+  const qFinal = await query(table, `layout_final_${table}`);
+  const verify = (q: any) => q.queries.map((x: any) => x.resultRows);
+  results[`layout_${n}`] = { table, n, exportBatchRows: batch, before, compaction, maintenance, sameResults: JSON.stringify(verify(qBefore)) === JSON.stringify(verify(qAfter)) && JSON.stringify(verify(qAfter)) === JSON.stringify(verify(qFinal)), queriesBefore: qBefore.queries, queriesAfter: qAfter.queries, queriesFinal: qFinal.queries };
+  save();
+}
+
 const [cmd, a1, a2] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const num = (s: string | undefined, d: number) => Number((s ?? "").replace(/^n=/, "") || d);
 if (cmd === "e2e") await e2e(num(a1, 1_000_000));
 else if (cmd === "bulk") await bulk(a1!, num(a2, 10_000_000));
 else if (cmd === "query") await query(a1!);
-else throw new Error("usage: e2e [n] | bulk <table> <n> | query <table>");
+else if (cmd === "layout") await layout(num(a1, 10_000_000), num(a2, 250_000));
+else throw new Error("usage: e2e [n] | bulk <table> <n> | query <table> | layout [n] [exportBatchRows]");
