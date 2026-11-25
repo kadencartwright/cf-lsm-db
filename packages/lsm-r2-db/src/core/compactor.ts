@@ -66,7 +66,15 @@ export async function runCompaction(store: ObjectStore, msg: CompactionMessage, 
       }
     : undefined;
   // L1 is the bottom level, so trailing tombstones with nothing older retained are dropped.
-  for await (const v of retain(counted(), msg.retention, true, { keepAbove: msg.keepAbove, maxSnapshotSeq: msg.maxSnapshotSeq, evictFor })) {
+  const pins = (msg.keepAboveFor ?? []).map((p) => ({ prefix: fromHex(p.prefix), seq: p.seq }));
+  const keepAboveFor = pins.length
+    ? (key: Uint8Array) => {
+        let m: number | undefined;
+        for (const p of pins) if (hasPrefix(key, p.prefix)) m = m === undefined ? p.seq : Math.min(m, p.seq);
+        return m;
+      }
+    : undefined;
+  for await (const v of retain(counted(), msg.retention, true, { keepAbove: msg.keepAbove, keepAboveFor, maxSnapshotSeq: msg.maxSnapshotSeq, evictFor })) {
     // Never split one key's versions across tables (keeps L1 non-overlapping).
     if (b.approxBytes >= msg.tableBytes && b.lastKey && compareBytes(b.lastKey, v.key) !== 0) await finishTable();
     b.add(v);

@@ -69,8 +69,10 @@ export interface CompactionMessage {
   bloomBitsPerKey: number;
   /** Compaction read-ahead per input (bytes per ranged GET). */
   readaheadBytes?: number;
-  /** Keep every version above this seq (unread changes of registered consumers). */
+  /** Keep every version above this seq (unread changes of registered consumers without a prefix). */
   keepAbove?: number;
+  /** Per-prefix pins of prefix-scoped consumers: keep versions of keys under `prefix` (hex) above `seq`. */
+  keepAboveFor?: { prefix: string; seq: number }[];
   /** Highest live snapshot seq at planning time (eviction never removes a version a snapshot may see). */
   maxSnapshotSeq?: number;
   /** Opt-in retention evictions: hex key prefix and seq cutoff. */
@@ -927,18 +929,28 @@ export class ShardEngine {
   /** Lowest seq whose later changes some registered consumer still needs (Infinity = none). */
   private changePin(s = this.state): number {
     let m = Infinity;
-    for (const c of Object.values(s.cursors)) if (c.pinsChanges) m = Math.min(m, c.seq);
+    for (const c of Object.values(s.cursors)) if (c.pinsChanges && !c.prefix) m = Math.min(m, c.seq);
     return m;
+  }
+
+  /** Pins of prefix-scoped consumers, merged per prefix (lowest seq wins). */
+  private prefixPins(s = this.state): { prefix: string; seq: number }[] {
+    const m = new Map<string, number>();
+    for (const c of Object.values(s.cursors)) if (c.pinsChanges && c.prefix) m.set(c.prefix, Math.min(m.get(c.prefix) ?? Infinity, c.seq));
+    return [...m].map(([prefix, seq]) => ({ prefix, seq }));
   }
 
   /** Effective opt-in evictions: each policy's cursor, never past any consumer's unread changes. */
   private evictions(s = this.state): { prefix: string; cutoff: number }[] {
     const pin = this.changePin(s);
+    const scoped = this.prefixPins(s);
     const out: { prefix: string; cutoff: number }[] = [];
     for (const p of s.policies) {
       const c = s.cursors[p.cursor];
       if (!c) continue;
-      const cutoff = Math.min(c.seq, pin);
+      // Only consumers whose prefix overlaps the policy's keys hold its eviction back.
+      const overlap = scoped.filter((x) => x.prefix.startsWith(p.prefix) || p.prefix.startsWith(x.prefix)).reduce((a, x) => Math.min(a, x.seq), Infinity);
+      const cutoff = Math.min(c.seq, pin, overlap);
       if (cutoff > 0) out.push({ prefix: p.prefix, cutoff });
     }
     return out;
@@ -1006,6 +1018,7 @@ export class ShardEngine {
       bloomBitsPerKey: this.cfg.bloomBitsPerKey,
       readaheadBytes: this.cfg.compactionReadaheadBytes,
       ...(pin < Infinity ? { keepAbove: pin } : {}),
+      ...(this.prefixPins().length ? { keepAboveFor: this.prefixPins() } : {}),
       maxSnapshotSeq: snaps.length ? Math.max(...snaps) : -1,
       evict: this.evictions(),
       createdAt: now,
@@ -1019,8 +1032,8 @@ export class ShardEngine {
   }
 
   static message(j: CompactionJob): CompactionMessage {
-    const { shard, jobId, token, l0, l1, retention, maxInputSeq, blockBytes, tableBytes, bloomBitsPerKey, readaheadBytes, keepAbove, maxSnapshotSeq, evict } = j;
-    return { shard, jobId, token, l0, l1, retention, maxInputSeq, blockBytes, tableBytes, bloomBitsPerKey, readaheadBytes, keepAbove, maxSnapshotSeq, evict };
+    const { shard, jobId, token, l0, l1, retention, maxInputSeq, blockBytes, tableBytes, bloomBitsPerKey, readaheadBytes, keepAbove, keepAboveFor, maxSnapshotSeq, evict } = j;
+    return { shard, jobId, token, l0, l1, retention, maxInputSeq, blockBytes, tableBytes, bloomBitsPerKey, readaheadBytes, keepAbove, keepAboveFor, maxSnapshotSeq, evict };
   }
 
   /** A worker announces an attempt before uploading; its outputs are then protected from orphan GC. */
@@ -1089,6 +1102,7 @@ export class ShardEngine {
         if (j.evict?.length && s.snapshots.some((x) => x.expiresAt > now && x.seq > (j.maxSnapshotSeq ?? -1))) return ((reason = "snapshot created during an evicting job"), null);
         // A consumer (re-)registered behind the job's change pin could miss collapsed versions.
         if (this.changePin(s) < (j.keepAbove ?? Infinity)) return ((reason = "consumer cursor moved behind the job's change pin"), null);
+        for (const p of this.prefixPins(s)) if (p.seq < (j.keepAboveFor?.find((x) => x.prefix === p.prefix)?.seq ?? Infinity)) return ((reason = `consumer cursor (prefix ${p.prefix}) is behind the job's change pin`), null);
         if (j.leaseUntil <= now) return ((reason = "job lease expired"), null);
         return { compact: { jobId, removeL0: j.l0.map((t) => t.id), removeL1: j.l1.map((t) => t.id), add: outputs } };
       },
@@ -1271,7 +1285,13 @@ export class ShardEngine {
    * it advances (history before registration may already be collapsed to the
    * newest version per key). Idempotent for an existing cursor.
    */
-  async registerCursor(name: string, o: { from?: "now" | number; pinsChanges?: boolean } = {}) {
+  /**
+   * Register a consumer cursor. `pinsChanges` (default true) makes compaction keep
+   * every version above the cursor so the consumer reads each change, deletes
+   * included. With `prefix`, the pin covers only keys under that prefix, so a slow
+   * consumer never holds back compaction or retention of unrelated keys.
+   */
+  async registerCursor(name: string, o: { from?: "now" | number; pinsChanges?: boolean; prefix?: Uint8Array } = {}) {
     this.assertAlive();
     if (!/^[\w.:-]{1,64}$/.test(name)) throw err.invalid("cursor name must be 1-64 of [A-Za-z0-9_.:-]");
     await this.enqueueCommit(
@@ -1279,7 +1299,7 @@ export class ShardEngine {
         if (s.cursors[name]) return null;
         const seq = o.from === undefined || o.from === "now" ? s.lastSeq : o.from;
         if (!(seq >= 0 && seq <= s.lastSeq)) throw err.invalid(`cursor start ${seq} outside [0, ${s.lastSeq}]`);
-        return { cursorRegister: { name, seq, pinsChanges: o.pinsChanges ?? true } };
+        return { cursorRegister: { name, seq, pinsChanges: o.pinsChanges ?? true, ...(o.prefix?.length ? { prefix: toHex(o.prefix) } : {}) } };
       },
       () => true,
     );
@@ -1364,6 +1384,26 @@ export class ShardEngine {
         items.push(x);
       }
       return { items, more, seq: to, shard: this.shard };
+    });
+  }
+
+  /**
+   * Every version with seq in [from, to] (optionally under `prefix`), in commit
+   * order (seq ascending; key order within one seq). Includes unflushed versions.
+   * The whole range is materialized: callers bound it (`maxVersions`).
+   */
+  async changesInOrder(o: { from: number; to: number; prefix?: Uint8Array; maxVersions?: number }) {
+    this.assertAlive();
+    const max = o.maxVersions ?? 100_000;
+    return this.withView(async (v) => {
+      const to = Math.min(o.to, v.atSeq);
+      const items: Version[] = [];
+      for await (const x of changeStream(this.reader, v, o.from, to, undefined, o.prefix)) {
+        if (items.length === max) throw err.invalid(`more than ${max} versions in [${o.from}, ${to}]: request a smaller range`);
+        items.push(x);
+      }
+      items.sort((a, b) => a.seq - b.seq);
+      return { items, seq: to, shard: this.shard };
     });
   }
 

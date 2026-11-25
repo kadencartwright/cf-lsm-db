@@ -17,7 +17,7 @@
   "scripts": {
     "test": "pnpm test:unit && pnpm test:workers",
     "test:unit": "vitest run -c vitest.node.config.ts",
-    "test:workers": "vitest run -c vitest.config.ts",
+    "test:workers": "vitest run -c vitest.config.ts && vitest run -c vitest.views.config.ts",
     "test:e2e": "node --import tsx scripts/e2e-recovery.ts",
     "verify": "pnpm test && pnpm test:e2e",
     "dev": "node --import tsx scripts/dev.ts",

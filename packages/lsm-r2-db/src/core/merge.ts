@@ -91,10 +91,15 @@ export async function* retain(
   src: AsyncIterable<Version>,
   snapshotSeqsDesc: readonly number[],
   bottommost: boolean,
-  opts: { keepAbove?: number; maxSnapshotSeq?: number; evictFor?: (key: Uint8Array) => number | undefined } = {},
+  opts: { keepAbove?: number; keepAboveFor?: (key: Uint8Array) => number | undefined; maxSnapshotSeq?: number; evictFor?: (key: Uint8Array) => number | undefined } = {},
 ): AsyncGenerator<Version> {
   let group: Version[] = [];
-  const flush = () => retainVersions(group, snapshotSeqsDesc, bottommost, { keepAbove: opts.keepAbove, maxSnapshotSeq: opts.maxSnapshotSeq, evictCutoff: opts.evictFor?.(group[0]!.key) });
+  const keepAbove = (key: Uint8Array) => {
+    const scoped = opts.keepAboveFor?.(key);
+    if (scoped === undefined) return opts.keepAbove;
+    return opts.keepAbove === undefined ? scoped : Math.min(opts.keepAbove, scoped);
+  };
+  const flush = () => retainVersions(group, snapshotSeqsDesc, bottommost, { keepAbove: keepAbove(group[0]!.key), maxSnapshotSeq: opts.maxSnapshotSeq, evictCutoff: opts.evictFor?.(group[0]!.key) });
   for await (const v of src) {
     if (group.length && compareBytes(group[0]!.key, v.key) !== 0) {
       yield* flush();

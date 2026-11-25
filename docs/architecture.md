@@ -423,3 +423,65 @@ commit after 2 h idle cost 1 extra LIST.
   whose SHA-256 is configured in `SLATE_API_TOKENS` (roles read < write <
   admin; unset = everything refused). Test hooks additionally need
   `TEST_HOOKS=1`, which only local fixtures and test configs set.
+
+
+## Consumers: the ordered-change contract (generic; used by every app)
+
+Applications that derive state from a shard's changes (materialized views,
+syncs, exports) rely only on the guarantees below. Each is tested in
+`packages/lsm-r2-db` (`test/unit/consumers.test.ts`,
+`test/views/view-runner.test.ts`). Nothing else about compaction, paging or
+flushing is part of the contract.
+
+### 1. Ordering domains
+
+- A key's **routing segment** (everything before its first `/`) is its
+  ordering domain.
+- All keys of a domain live on one shard. Their commits are totally ordered by
+  `seq`, and a batch within one shard is atomic.
+- Any future resharding must move whole domains and preserve this.
+
+### 2. In-order delivery
+
+`changesInOrder({from, to, prefix})` returns **every version** with
+`seq ∈ [from, to]` under the prefix:
+
+- in commit order (`seq` ascending; key order within one `seq`);
+- deletes included (value `null`);
+- unflushed versions included;
+- the caller bounds the range.
+
+### 3. Consumer cursors with scoped history pins
+
+- `registerCursor(name, {from, pinsChanges, prefix})` registers a cursor.
+- A pinning cursor keeps every version above its position readable until it
+  advances.
+- With `prefix`, the pin covers **only keys under that prefix**. A slow
+  consumer never holds back compaction, or opt-in retention, of unrelated keys.
+- Cursors without a prefix pin the whole shard (the previous behavior).
+- Cursors and pins are recovered from the object store like every other
+  metadata.
+
+### 4. ViewRunner
+
+`ViewRunner` (`@slate/lsm-r2-db/cloudflare`) is the supported way to consume
+changes. An application defines `{name, prefix, apply(batch, read) → ops}` and
+the runner owns everything else:
+
+- the scoped cursor;
+- batches in commit order;
+- flushing when poked;
+- committing `apply`'s writes **atomically** with a per-domain applied-through
+  marker (`<segment>/\0view\0<name>`), so a replay after a crash or a lost
+  cursor is skipped;
+- the alarm loop and backoff;
+- status.
+
+The rules for `apply`:
+
+- Its writes must stay on the view's shard.
+- External side effects (lake commits, webhooks) must be idempotent on their
+  own.
+
+**Rule for applications:** consume changes through `ViewRunner`. Do not call
+the low-level consumer RPCs directly.

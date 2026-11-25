@@ -58,6 +58,8 @@ export interface CursorRec {
   at: number;
   /** While set, compaction keeps every version with seq > `seq` so the consumer can read each change. */
   pinsChanges: boolean;
+  /** Hex key prefix the consumer reads; when set, the pin applies only to keys under it. */
+  prefix?: string;
 }
 /**
  * Opt-in retention: versions of keys under `prefix` (hex) whose seq <= the named
@@ -112,7 +114,7 @@ export interface CommitRecord {
   receiptExpire?: string[];
   gc?: { deleted: string[] };
   /** Register (or re-register) a consumer cursor starting after `seq`. */
-  cursorRegister?: { name: string; seq: number; pinsChanges: boolean };
+  cursorRegister?: { name: string; seq: number; pinsChanges: boolean; prefix?: string };
   /** A consumer processed seqs (prev, upTo]; `ref` is the consumer's own receipt (e.g. a table snapshot id). */
   cursorAdvance?: { name: string; from: number; upTo: number; ref: string };
   cursorDrop?: string[];
@@ -258,7 +260,7 @@ export function applyRecord(prev: ShardState, r: CommitRecord, hash: string): Sh
   if (r.cursorRegister) {
     const c = r.cursorRegister;
     if (c.seq < 0 || c.seq > s.lastSeq) fail("cursor start beyond committed data");
-    s.cursors[c.name] = { seq: c.seq, ref: "", at: r.ts, pinsChanges: c.pinsChanges };
+    s.cursors[c.name] = { seq: c.seq, ref: "", at: r.ts, pinsChanges: c.pinsChanges, ...(c.prefix ? { prefix: c.prefix } : {}) };
   }
   if (r.cursorAdvance) {
     const a = r.cursorAdvance;

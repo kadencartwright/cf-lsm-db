@@ -238,7 +238,7 @@ export class ShardOwner extends DurableObject<Env> {
   }
 
   // ---------------- consumers / retention (generic; no consumer-specific logic here) ----------------
-  registerCursor(shard: number, name: string, o: { from?: "now" | number; pinsChanges?: boolean } = {}) {
+  registerCursor(shard: number, name: string, o: { from?: "now" | number; pinsChanges?: boolean; prefix?: Uint8Array } = {}) {
     return wrap(async () => (await this.eng(shard)).registerCursor(name, o));
   }
   dropCursor(shard: number, name: string) {
@@ -255,6 +255,9 @@ export class ShardOwner extends DurableObject<Env> {
   }
   dropRetentionPolicy(shard: number, id: string) {
     return wrap(async () => (await this.eng(shard)).dropRetentionPolicy(id));
+  }
+  changesInOrder(shard: number, o: { from: number; to: number; prefix?: Uint8Array; maxVersions?: number }) {
+    return wrap(async () => (await this.eng(shard)).changesInOrder(o));
   }
   changes(shard: number, o: { from: number; to: number; limit?: number; after?: Uint8Array; prefix?: Uint8Array }) {
     return wrap(async () => (await this.eng(shard)).changes(o));

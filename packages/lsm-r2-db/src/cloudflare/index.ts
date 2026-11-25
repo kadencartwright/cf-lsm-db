@@ -17,3 +17,4 @@ export {
   unwrapRpc,
   type WireFaultRule,
 } from "./shard-owner.ts";
+export { ViewRunner, viewInstanceName, viewMarkerKey, type ViewDefinition, type ViewReader, type ViewStatus } from "./view-runner.ts";
