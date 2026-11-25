@@ -33,7 +33,8 @@
     "cache-bench": "node --import tsx scripts/cache-bench.ts",
     "range-cache-bench": "node --import tsx scripts/range-cache-bench.ts",
     "admission-bench": "node --import tsx scripts/admission-bench.ts",
-    "block-bench": "node --import tsx scripts/block-bench.ts"
+    "block-bench": "node --import tsx scripts/block-bench.ts",
+    "compaction-sim": "node --import tsx scripts/compaction-sim.ts"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
