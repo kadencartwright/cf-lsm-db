@@ -1,0 +1,26 @@
+{
+  "name": "@slate/shop-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Sample storefront UI (Foldkit) for the shop demo; instrumented with the product-analytics POC.",
+  "scripts": {
+    "build": "vite build",
+    "test": "vitest run -c vitest.config.ts"
+  },
+  "dependencies": {
+    "@effect/platform-browser": "4.1.4",
+    "@foldkit/ui": "0.171.0",
+    "@slate/shop": "workspace:*",
+    "effect": "4.1.4",
+    "foldkit": "0.171.0"
+  },
+  "devDependencies": {
+    "@foldkit/vite-plugin": "0.29.1",
+    "@tailwindcss/vite": "4.3.5",
+    "tailwindcss": "4.3.5",
+    "vite": "8.3.8",
+    "vitest": "5.1.2",
+    "happy-dom": "20.14.5"
+  }
+}

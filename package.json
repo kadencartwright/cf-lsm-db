@@ -9,7 +9,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "typecheck": "tsc -p .",
+    "typecheck": "tsc -p . && tsc -p apps/shop-web",
     "check:boundaries": "node --import tsx scripts/check-boundaries.ts && vitest run --root . --dir scripts",
     "test": "pnpm typecheck && pnpm check:effects && pnpm check:boundaries && pnpm -r --workspace-concurrency=1 test",
     "test:db": "pnpm --filter @slate/lsm-r2-db test",

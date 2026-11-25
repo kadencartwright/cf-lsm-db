@@ -52,7 +52,9 @@ export const findFloatingEffects = (tsconfig = resolve(root, "tsconfig.json")) =
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(dirname(import.meta.filename), "check-floating-effects.ts")) {
   Effect.runPromise(
-    findFloatingEffects().pipe(
+    // The workspace, and the storefront (a browser project with its own tsconfig).
+    Effect.all([findFloatingEffects(), findFloatingEffects(resolve(root, "apps/shop-web/tsconfig.json"))]).pipe(
+      Effect.map(([a, b]) => [...a, ...b]),
       Effect.tap((f) => Effect.forEach(f, (x) => Console.error(`${x.file}:${x.line}  floating Effect: ${x.text}`), { discard: true })),
       Effect.tap((f) => Console.log(f.length ? `${f.length} floating Effect(s)` : "no floating Effects")),
       Effect.map((f) => (process.exitCode = f.length ? 1 : 0)),

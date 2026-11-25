@@ -5,6 +5,7 @@
 //! Env: PORT (default 50051), S3_ENDPOINT, S3_REGION, S3_ACCESS_KEY_ID,
 //! S3_SECRET_ACCESS_KEY, MEMORY_LIMIT_MB (DataFusion memory pool), COMPUTE_TOKEN
 //! (optional bearer token required in the `authorization` metadata).
+mod json;
 mod query;
 mod rewrite;
 mod schema;
@@ -172,6 +173,39 @@ mod tests {
         let mut s = c.query(r).await.unwrap().into_inner();
         let e = s.message().await.unwrap_err();
         assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn json_property_functions() {
+        let url = serve(None).await;
+        let mut c = LakeComputeClient::connect(url).await.unwrap();
+        const P: &str = r#"{"type":"struct","fields":[{"id":1,"name":"properties","required":false,"type":"string"}]}"#;
+        let rows = [
+            r#"{"properties":"{\"revenue\":12.5,\"sku\":\"A-1\",\"qty\":\"3\",\"tags\":[1,2]}"}"#,
+            r#"{"properties":"{\"revenue\":null}"}"#,
+            r#"{"properties":"not json"}"#,
+            r#"{"properties":null}"#,
+        ]
+        .join("\n");
+        let req = QueryRequest {
+            sql: "SELECT json_num(properties, 'revenue') r, json_str(properties, 'sku') s, json_num(properties, 'qty') q, json_str(properties, 'tags') t, json_str(properties, 'missing') m FROM t".into(),
+            sources: vec![Source { name: "t".into(), iceberg_schema_json: P.into(), parquet_paths: vec![], ndjson: rows.into_bytes(), parquet_sizes: vec![] }],
+            setup: vec![],
+        };
+        let mut s = c.query(req).await.unwrap().into_inner();
+        let mut out = Vec::new();
+        while let Some(chunk) = s.message().await.unwrap() {
+            out.extend(String::from_utf8(chunk.ndjson).unwrap().lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()));
+        }
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0]["r"], 12.5);
+        assert_eq!(out[0]["s"], "A-1");
+        assert_eq!(out[0]["q"], 3.0);
+        assert_eq!(out[0]["t"], "[1,2]");
+        assert!(out[0].get("m").is_none() || out[0]["m"].is_null());
+        for r in &out[1..] {
+            assert!(r.get("r").is_none() || r["r"].is_null());
+        }
     }
 
     #[test]

@@ -25,12 +25,15 @@ const pkgs = {
   lake: "packages/lake-iceberg",
   app: "apps/product-analytics-poc",
   warehouse: "apps/warehouse-sources",
+  shop: "apps/shop",
+  shopWeb: "apps/shop-web",
   rivet: "hosts/rivet",
 } as const;
 
 /** Public entry points per package (anything else is a deep import). */
 const publicEntries: Record<string, string[]> = {
   "@slate/lsm-r2-db": ["", "/cloudflare", "/cloudflare/worker", "/testing", "/dev-tools", "/adapters/s3", "/adapters/r2", "/adapters/memory"],
+  "@slate/shop": ["/domain"],
   "@slate/lake-iceberg": ["", "/catalog", "/catalog/worker", "/catalog/server", "/parquet-wasm", "/parquet.wasm", "/export", "/compute", "/compute/container"],
 };
 

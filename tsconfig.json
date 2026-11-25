@@ -33,5 +33,8 @@
     "hosts/*/src/**/*.ts",
     "hosts/*/*.ts",
     "scripts/**/*.ts"
+  ],
+  "exclude": [
+    "apps/shop-web/**"
   ]
 }

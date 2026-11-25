@@ -1,0 +1,28 @@
+{
+  "name": "@slate/shop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Sample e-commerce shop: API Worker on @slate/lsm-r2-db, instrumented with the product-analytics POC; storefront UI in apps/shop-web (Foldkit).",
+  "exports": {
+    "./domain": "./src/domain.ts"
+  },
+  "scripts": {
+    "test": "pnpm test:unit && pnpm test:workers",
+    "test:unit": "vitest run -c vitest.node.config.ts",
+    "test:workers": "vitest run -c vitest.config.ts",
+    "simulate": "node --import tsx scripts/simulate.ts",
+    "demo": "node --import tsx scripts/demo.ts",
+    "dev": "node --import tsx scripts/dev.ts",
+    "smoke": "node --import tsx scripts/smoke.ts"
+  },
+  "dependencies": {
+    "@slate/lsm-r2-db": "workspace:*",
+    "effect": "4.1.4"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@effect/platform-node": "4.1.4",
+    "alchemy": "2.0.0-beta.87"
+  }
+}

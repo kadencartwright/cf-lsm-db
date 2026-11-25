@@ -41,6 +41,8 @@ pub fn session<'a>(stores: &Stores, counters: &Arc<Counters>, uris: impl Iterato
         rt = rt.with_memory_limit(mb << 20, 1.0);
     }
     let ctx = SessionContext::new_with_config_rt(cfg, rt.build_arc().map_err(|e| e.to_string())?);
+    ctx.register_udf(crate::json::json_str());
+    ctx.register_udf(crate::json::json_num());
     let mut seen = HashSet::new();
     for u in uris {
         let (bucket, _) = split_uri(&format!("{}/x", u.trim_end_matches('/')))?;
