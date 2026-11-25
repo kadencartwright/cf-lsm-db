@@ -2,9 +2,10 @@
  * Fresh queries (Iceberg ∪ DB tail) stay exact while export races, crashes
  * between catalog commit and cursor advance, compaction-driven tail eviction,
  * snapshot expiry and file cleanup all happen underneath. In-process engine on
- * MemStore + in-process catalog; DuckDB (Node) executes the SQL.
+ * MemStore + in-process catalog; the lake-compute Query contract is emulated by
+ * DuckDB (test/support/duck-compute.ts).
  */
-import { DuckDBInstance } from "@duckdb/node-api";
+import { duckCompute } from "../support/duck-compute.ts";
 import { IcebergAppender, RestCatalogClient } from "@slate/lake-iceberg";
 import { handleCatalogRequest, IcebergCatalog } from "@slate/lake-iceberg/catalog";
 import { defaultConfig, MemStore, runCompaction, ShardEngine, utf8 } from "@slate/lsm-r2-db";
@@ -25,9 +26,7 @@ async function world(evict: boolean) {
   await e.registerCursor(EXPORT_CURSOR, { from: 0 });
   if (evict) await e.setRetentionPolicy({ id: "events-tail", prefix: utf8(EVENT_PREFIX), cursor: EXPORT_CURSOR });
   const appender = new IcebergAppender(store, keyFor, client, NAMESPACE, TABLE);
-  const duck = await (await DuckDBInstance.create(":memory:")).connect();
-  await duck.run("SET TimeZone = 'UTC'");
-  const fq = new FreshQuery({ tail: engineTailPort([e]), catalog: client, appender, store, keyFor, duck, shardOf: () => 0 });
+  const fq = new FreshQuery({ tail: engineTailPort([e]), catalog: client, appender, store, keyFor, compute: duckCompute(store, keyFor), shardOf: () => 0 });
   const compact = async () => {
     while (e.planCompaction(true)) {
       const j = e.activeJob()!;
@@ -54,8 +53,8 @@ describe("fresh query: Iceberg snapshot ∪ DB tail at a pinned per-shard cut", 
       for (const r of rows) if (r.team_id === TEAM) expected.set(r.uuid, r.timestamp);
     };
     const check = async (label: string) => {
-      const r = await w.fq.team<[string, bigint]>(TEAM, "SELECT uuid, count(*) OVER () FROM events ORDER BY uuid", [lastReceipt]);
-      const got = r.rows.map((x) => x[0]);
+      const r = await w.fq.team(TEAM, "SELECT uuid, count(*) OVER () n FROM events ORDER BY uuid", [lastReceipt]);
+      const got = r.rows.map((x) => x.uuid as string);
       expect(new Set(got).size, `${label}: duplicates`).toBe(got.length);
       expect(got.sort(), `${label}: rows`).toEqual([...expected.keys()].sort());
       return r;
@@ -110,10 +109,9 @@ describe("fresh query: Iceberg snapshot ∪ DB tail at a pinned per-shard cut", 
         return tail.changes(s, o);
       },
     };
-    const duck = await (await DuckDBInstance.create(":memory:")).connect();
-    const fq = new FreshQuery({ tail: racing, catalog: w.client, appender: w.appender, store: w.store, keyFor, duck, shardOf: () => 0 });
-    const r = await fq.team<[bigint]>(5, "SELECT count(*) FROM events");
-    expect(Number(r.rows[0]![0])).toBe(60);
+    const fq = new FreshQuery({ tail: racing, catalog: w.client, appender: w.appender, store: w.store, keyFor, compute: duckCompute(w.store, keyFor), shardOf: () => 0 });
+    const r = await fq.team(5, "SELECT count(*) n FROM events");
+    expect(Number(r.rows[0]!.n)).toBe(60);
     expect(r.cuts[0]!.watermark).toBe(0);
     expect(r.cuts[0]!.tailRows).toBe(60); // served from the DB: the pinned snapshot blocked eviction
   });

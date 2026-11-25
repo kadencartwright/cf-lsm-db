@@ -85,6 +85,14 @@ Transport and access:
 - **Instance size:** the local benchmarks pin the container to 2 vCPU / 8 GiB
   (`--cpus 2 --memory 8g`, DataFusion memory pool 6 GiB), roughly `standard-3`.
 
+## Callers (see [runtime-placement.md](runtime-placement.md))
+
+- **`Query`:** fresh queries. `POST /analytics/v1/query` runs in the analytics
+  Worker (`apps/product-analytics-poc/src/fresh-query.ts`).
+- **`Rewrite`:** the `LayoutCompactor` Durable Object, through
+  `compactTable` (`src/compaction.ts`).
+- **Node:** calls the service only from benchmarks.
+
 ## Local status
 
 | path | status |

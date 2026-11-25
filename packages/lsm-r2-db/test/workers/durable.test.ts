@@ -105,7 +105,9 @@ describe("Queue-driven compaction", () => {
     await new Promise((r) => setTimeout(r, 500));
     const st2 = (await call("GET", `/admin/${S}/status`)).body;
     expect(st2.metrics.compactionsInstalled).toBe(1);
-    expect(st2.gen).toBe(st.body.gen); // the duplicate produced no commit
+    // The duplicate installed nothing: the table set is the one the first install produced.
+    // (The generation itself may move: the shard's maintenance alarm can commit in the meantime.)
+    expect(st2.l1Keys).toEqual(st.body.l1Keys);
     expect(st2.l0).toBe(0);
     for (let i = 0; i < 20; i++) expect((await call("GET", `/v1/kv/${seg}/${i}`)).body.value).toBe("r2");
   });

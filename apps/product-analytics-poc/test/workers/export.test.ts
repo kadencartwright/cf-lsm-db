@@ -51,24 +51,24 @@ describe("analytics host: automatic continuous export", () => {
     expect((await call("POST", "/test/0/clock", { offsetMs: 0 }, "test-writer")).status).toBe(403);
     // Identity facts share the shard but are never exported as events.
     expect((await call("POST", "/analytics/v1/identify", { team: 12, a: "anon", b: "user" }, "test-writer")).status).toBe(200);
-    const r = await capture(12, 120, 3);
-    const shard = r.shard;
-    await call("POST", `/admin/${shard}/flush`);
-    const before = (await status()).shards[shard];
-    // Crash the next step right after its catalog commit (cursor not advanced).
+    // Arm the fault first: the next step that commits crashes right after its catalog commit.
+    const shard = (await capture(12, 1, 2)).shard;
+    await until(status, (x) => x.shards[shard].cursor === x.shards[shard].lastSeq);
     expect((await call("POST", `/analytics/v1/test-fault/${shard}`)).body).toBe(true);
-    const d1 = await call("POST", `/analytics/v1/export/${shard}`);
-    expect(d1.body.error).toMatch(/injected crash/);
-    const mid = (await status()).shards[shard];
-    expect(mid.watermark).toBeGreaterThan(mid.cursor); // catalog ahead of the DB cursor
-    expect(mid.coordinator.attempts).toBe(1);
+    const r = await capture(12, 120, 3);
+    expect(r.shard).toBe(shard);
+    await call("POST", `/admin/${shard}/flush`);
+    // /status is not one atomic read (table metadata first, then the shard, then the coordinator):
+    // wait until a single response shows both the crash and the catalog ahead of the cursor.
+    const mid = (await until(status, (x) => x.shards[shard].coordinator.lastError?.includes("injected crash") && x.shards[shard].watermark > (x.shards[shard].cursor ?? 0), 20_000)).shards[shard];
+    expect(mid.watermark).toBeGreaterThan(mid.cursor ?? 0); // catalog ahead of the DB cursor
+    expect(mid.coordinator.attempts).toBeGreaterThanOrEqual(1);
     // The automatic retry (backoff alarm) or a drain reconciles, then continues exactly once.
     const s = await until(status, (x) => x.shards[shard].watermark >= r.seq && x.shards[shard].cursor === x.shards[shard].watermark);
     expect(s.shards[shard].coordinator.attempts).toBe(0);
-    void before;
     const t = (await call("GET", "/iceberg/v1/namespaces/analytics/tables/events")).body;
     const total = t.metadata.snapshots.find((x: any) => x["snapshot-id"] === t.metadata["current-snapshot-id"]).summary["total-records"];
-    expect(Number(total)).toBeGreaterThanOrEqual(120);
+    expect(Number(total)).toBeGreaterThanOrEqual(121);
     void E;
   });
 });

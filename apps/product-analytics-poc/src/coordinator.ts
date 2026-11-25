@@ -117,9 +117,15 @@ export class ExportCoordinator extends DurableObject<AnalyticsEnv> {
         cursor: async () => ((await unwrapRpc(owner.status(shard))) as ShardStatus).cursors[EXPORT_CURSOR]?.seq ?? 0,
       };
       if ((await this.ctx.storage.get("fault")) === "before-advance") {
-        await this.ctx.storage.delete("fault");
-        await exportEvents(port, store, appender, { writer: wasmWriter(await wasm, "zstd3"), tuning: this.tuning(), skipAdvance: true });
-        throw new Error("injected crash after catalog commit, before cursor advance");
+        // Fires on the next step that actually commits (a step with nothing to export keeps it armed).
+        const f = await exportEvents(port, store, appender, { writer: wasmWriter(await wasm, "zstd3"), tuning: this.tuning(), skipAdvance: true });
+        if (f?.append?.status === "committed") {
+          await this.ctx.storage.delete("fault");
+          throw new Error("injected crash after catalog commit, before cursor advance");
+        }
+        if (f) throw new Error("fault step reconciled instead of committing; retrying");
+        await this.save();
+        return false;
       }
       const r = await exportEvents(port, store, appender, { writer: wasmWriter(await wasm, "zstd3"), tuning: this.tuning() });
       b.attempts = 0;
@@ -139,7 +145,7 @@ export class ExportCoordinator extends DurableObject<AnalyticsEnv> {
     }
   }
 
-  /** Local tests only (TEST_HOOKS=1): crash the next step after its catalog commit. */
+  /** Local tests only (TEST_HOOKS=1): crash the next committing step right after its catalog commit. */
   async testFault(shard: number) {
     if (this.env.TEST_HOOKS !== "1") throw new Error("test hooks disabled");
     await this.load(shard);

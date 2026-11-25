@@ -296,7 +296,11 @@ async function filesByDay(app: IcebergAppender, table: string) {
   return { md, byDay };
 }
 
-/** COMPACT (Node): DuckDB reads + sorts the day's files, the wasm writer emits team-clustered files, TS commits. */
+/**
+ * BASELINE ONLY (compute-layout): the former Node compaction — DuckDB reads + sorts the
+ * day's files, the wasm writer emits team-clustered files, TS commits. Production
+ * compaction is the LayoutCompactor DO + lake-compute (Rust); `layout` uses compactRust.
+ */
 async function compactNode(table: string, app: IcebergAppender, writes: CountingStore) {
   const t1 = performance.now();
   const { byDay } = await filesByDay(app, table);
@@ -387,7 +391,7 @@ const sameAll = (...qs: { queries: { result: string }[] }[]) => qs.every((q) => 
 async function layout(n: number, batch: number) {
   const { table, app, writes, before } = await exportShaped(n, batch);
   const qBefore = await query(table, `layout_before_${table}`);
-  const compaction = await compactNode(table, app, writes);
+  const compaction = await compactRust(table, app, writes, num(process.env.COMPACT_CONCURRENCY, 2));
   const qAfter = await query(table, `layout_after_${table}`);
   const maintenance = await maintain(table);
   const qFinal = await query(table, `layout_final_${table}`);

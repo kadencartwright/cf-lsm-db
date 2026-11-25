@@ -8,6 +8,14 @@
  *   POST /analytics/v1/identify  {team, a, b}                          (write)
  *   GET  /analytics/v1/status                                          (read)
  *   POST /analytics/v1/export/<shard>   drain the shard's export now   (admin)
+ *   POST /analytics/v1/query     {team, sql, setup?, receipts?}        (read)  fresh query: Iceberg ∪ DB tail,
+ *                                SQL executed by lake-compute (Rust/DataFusion)
+ *   POST /analytics/v1/compact   run layout compaction + maintenance now      (admin)
+ *   GET  /analytics/v1/person?team=&distinct_id=   canonical person id          (read)
+ *   /__lake-s3/...               DEV ONLY (LAKE_GATEWAY_KEY set): the R2 buckets in
+ *                                R2_GATEWAY_BUCKETS over the S3 subset lake-compute uses,
+ *                                for a local Docker container (in production the container's
+ *                                outbound handler serves the same thing, no route exists)
  *   /iceberg/v1/...              Iceberg REST catalog (its own OAuth2 if
  *                                CATALOG_AUTH_SECRET is set, else engine admin token)
  *   everything else              the engine API (/v1, /admin, /test)
@@ -16,10 +24,15 @@ import { type CatalogEnv, IcebergCatalogDO, routeCatalog } from "@slate/lake-ice
 import { utf8 } from "@slate/lsm-r2-db";
 import { authenticate, createSlateHandler, type Env as EngineEnv, ShardOwner, shardStub, unwrapRpc } from "@slate/lsm-r2-db/cloudflare";
 import { shardFor } from "@slate/lsm-r2-db";
+import { handleS3Gateway, type LakeComputeContainer } from "@slate/lake-iceberg/compute/container";
 import { ExportCoordinator, type ShardStatus } from "./coordinator.ts";
+import { FreshQuery } from "./fresh-query.ts";
+import { Identity, type IdentityKV } from "./identity.ts";
+import { computeConfigured, computeFor, lakeHandles, shardTailPort } from "./lake-env.ts";
+import { LayoutCompactor } from "./layout.ts";
 import { eventKey, EXPORT_CURSOR, NAMESPACE, TABLE } from "./schema.ts";
 
-export { ExportCoordinator, IcebergCatalogDO, ShardOwner };
+export { ExportCoordinator, IcebergCatalogDO, LayoutCompactor, ShardOwner };
 
 export interface AnalyticsEnv extends EngineEnv, CatalogEnv {
   EXPORTER: DurableObjectNamespace<ExportCoordinator>;
@@ -29,6 +42,22 @@ export interface AnalyticsEnv extends EngineEnv, CatalogEnv {
   EXPORT_TUNING?: string;
   EXPORTER_CLIENT_ID?: string;
   EXPORTER_CLIENT_SECRET?: string;
+  COMPACTOR: DurableObjectNamespace<LayoutCompactor>;
+  COMPACTOR_CLIENT_ID?: string;
+  COMPACTOR_CLIENT_SECRET?: string;
+  COMPACT_INTERVAL_MS?: string;
+  COMPACT_MIN_FILES?: string;
+  COMPACT_MAX_ROWS_PER_FILE?: string;
+  COMPACT_SNAPSHOT_AGE_MS?: string;
+  COMPACT_FILE_GRACE_MS?: string;
+  /** lake-compute: a URL (development: local Docker container) or the container-backed DO. */
+  LAKE_COMPUTE_URL?: string;
+  LAKE_COMPUTE_TOKEN?: string;
+  LAKE_COMPUTE?: DurableObjectNamespace<LakeComputeContainer>;
+  /** Development only: enables /__lake-s3 for a local container; it signs with this access key id. */
+  LAKE_GATEWAY_KEY?: string;
+  /** {"<bucket>": "<R2 binding>"}: buckets lake-compute may read/write. */
+  R2_GATEWAY_BUCKETS?: string;
 }
 
 const json = (v: unknown, status = 200) => Response.json(v, { status });
@@ -46,8 +75,38 @@ interface CaptureEvent {
   properties?: Record<string, unknown>;
 }
 
+const compactor = (env: AnalyticsEnv) => env.COMPACTOR.get(env.COMPACTOR.idFromName(`layout-${NAMESPACE}.${TABLE}`));
+/** Per-isolate: arm the compactor's alarm once (cheap idempotent call). */
+let compactorArmed = false;
+
+/** Identity facts on the owning shard (one routing segment per team). */
+function identityKV(env: AnalyticsEnv): IdentityKV {
+  return {
+    put: (key, value, requestId) => unwrapRpc(shardStub(env, shardFor(key, shards(env))).write(shardFor(key, shards(env)), [{ kind: "put", key, value }], requestId)),
+    async *scanKeys(prefix) {
+      const s = shardFor(prefix, shards(env));
+      const end = prefix.slice();
+      end[end.length - 1]!++;
+      let start = prefix;
+      for (;;) {
+        const page = (await unwrapRpc(shardStub(env, s).scan(s, { start, end, limit: 1000 }))) as { items: { key: Uint8Array }[]; more: boolean };
+        for (const it of page.items) yield it.key;
+        if (!page.more || !page.items.length) return;
+        const last = page.items[page.items.length - 1]!.key;
+        start = new Uint8Array(last.length + 1);
+        start.set(last);
+      }
+    },
+  };
+}
+
 async function analytics(req: Request, env: AnalyticsEnv, ctx: ExecutionContext): Promise<Response | null> {
   const u = new URL(req.url);
+  if (u.pathname.startsWith("/__lake-s3/") && env.LAKE_GATEWAY_KEY) return handleS3Gateway(req, env as never, { pathPrefix: "/__lake-s3", accessKey: env.LAKE_GATEWAY_KEY });
+  if (!compactorArmed && computeConfigured(env)) {
+    compactorArmed = true;
+    ctx.waitUntil(compactor(env).ensureScheduled().catch(() => (compactorArmed = false)));
+  }
   if (u.pathname.startsWith("/iceberg/")) {
     if (!env.CATALOG_AUTH_SECRET) await authenticate(req, env.SLATE_API_TOKENS, "admin");
     return routeCatalog(req, env);
@@ -78,10 +137,31 @@ async function analytics(req: Request, env: AnalyticsEnv, ctx: ExecutionContext)
   if (req.method === "POST" && op === "identify") {
     await authenticate(req, env.SLATE_API_TOKENS, "write");
     const b = (await req.json()) as { team: number; a: string; b: string };
-    const [x, y] = b.a < b.b ? [b.a, b.b] : [b.b, b.a];
-    const key = utf8(`pid:${b.team}/edge/${x}\0${y}`);
-    const shard = shardFor(key, shards(env));
-    return json(await unwrapRpc(shardStub(env, shard).write(shard, [{ kind: "put", key, value: utf8("1") }], `pid:${b.team}:${x}:${y}`.slice(0, 128))));
+    if (!Number.isSafeInteger(b.team)) return json({ error: "InvalidRequest", message: "team required" }, 400);
+    return json(await new Identity(identityKV(env)).link(b.team, String(b.a), String(b.b)));
+  }
+  if (req.method === "GET" && op === "person") {
+    await authenticate(req, env.SLATE_API_TOKENS, "read");
+    const team = Number(u.searchParams.get("team"));
+    const d = u.searchParams.get("distinct_id") ?? "";
+    if (!Number.isSafeInteger(team) || !d) return json({ error: "InvalidRequest", message: "team and distinct_id required" }, 400);
+    return json({ team, distinct_id: d, person: await new Identity(identityKV(env)).personOf(team, d) });
+  }
+  if (req.method === "POST" && op === "query") {
+    await authenticate(req, env.SLATE_API_TOKENS, "read");
+    if (!computeConfigured(env)) return json({ error: "Unavailable", message: "lake-compute is not configured" }, 503);
+    const b = (await req.json()) as { team: number; sql: string; setup?: string[]; receipts?: { shard: number; seq: number }[] };
+    if (!Number.isSafeInteger(b.team) || typeof b.sql !== "string") return json({ error: "InvalidRequest", message: "team and sql required" }, 400);
+    const h = lakeHandles(env);
+    const fq = new FreshQuery({ tail: shardTailPort(env), catalog: h.catalog, appender: h.appender, store: h.store, keyFor: h.keyFor, compute: computeFor(env), shardOf: (t) => shardFor(utf8(`ev:${t}/`), shards(env)) });
+    const t0 = Date.now();
+    const r = await fq.team(b.team, b.sql, b.receipts ?? [], b.setup ?? []);
+    return json({ ...r, ms: Date.now() - t0 });
+  }
+  if (req.method === "POST" && op === "compact") {
+    await authenticate(req, env.SLATE_API_TOKENS, "admin");
+    if (!computeConfigured(env)) return json({ error: "Unavailable", message: "lake-compute is not configured" }, 503);
+    return json(await compactor(env).run());
   }
   if (req.method === "GET" && op === "status") {
     await authenticate(req, env.SLATE_API_TOKENS, "read");
@@ -92,7 +172,7 @@ async function analytics(req: Request, env: AnalyticsEnv, ctx: ExecutionContext)
       const st = (await unwrapRpc(shardStub(env, s).status(s))) as ShardStatus;
       out.push({ shard: s, lastSeq: st.lastSeq, flushedSeq: st.flushedSeq, cursor: st.cursors[EXPORT_CURSOR]?.seq ?? null, watermark: Number(md?.properties[`slate.export.shard.${s}`] ?? 0), policies: st.policies, coordinator: await coordinator(env, s).status() });
     }
-    return json({ table: md ? { snapshots: md.snapshots.length } : null, shards: out });
+    return json({ table: md ? { snapshots: md.snapshots.length } : null, shards: out, compactor: await compactor(env).status() });
   }
   if (req.method === "POST" && op === "export" && parts[3] !== undefined) {
     await authenticate(req, env.SLATE_API_TOKENS, "admin");

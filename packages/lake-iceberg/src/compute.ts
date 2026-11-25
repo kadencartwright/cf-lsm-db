@@ -40,6 +40,12 @@ export interface QuerySource {
 export interface QueryStats { rows: number; io: IoStats; ms: number; rowGroupsPruned: number; rowGroupsMatched: number }
 export interface QueryResponse { columns: string[]; rows: Record<string, unknown>[]; stats: QueryStats }
 
+/** What callers need from lake-compute (a LakeComputeClient, or a LakeComputeContainer stub). */
+export interface LakeCompute {
+  rewrite(req: RewriteRequest): Promise<RewriteResponse>;
+  query(sql: string, sources: QuerySource[], setup?: string[]): Promise<QueryResponse>;
+}
+
 export class ComputeError extends Error {
   constructor(readonly grpcStatus: number, message: string) {
     super(`lake-compute grpc-status ${grpcStatus}: ${message}`);

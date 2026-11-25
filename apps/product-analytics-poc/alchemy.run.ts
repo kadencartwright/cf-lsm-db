@@ -8,7 +8,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import { topology as t } from "./infra/topology.ts";
-import type { ExportCoordinator, IcebergCatalogDO, ShardOwner } from "./src/worker.ts";
+import type { ExportCoordinator, IcebergCatalogDO, LayoutCompactor, ShardOwner } from "./src/worker.ts";
 
 if (process.env.SLATE_LOCAL_ONLY !== "1") throw new Error("the analytics POC is local-only: start it with `pnpm dev` (alchemy dev under the local launcher); deploy is not supported.");
 
@@ -20,6 +20,7 @@ export const CompactionQueue = Cloudflare.Queues.Queue("AnalyticsCompactionQueue
 export const Shard = Cloudflare.DurableObject<ShardOwner>(t.durable.className, { className: t.durable.className });
 export const Catalog = Cloudflare.DurableObject<IcebergCatalogDO>(t.catalog.className, { className: t.catalog.className });
 export const Exporter = Cloudflare.DurableObject<ExportCoordinator>(t.exporter.className, { className: t.exporter.className });
+export const Compactor = Cloudflare.DurableObject<LayoutCompactor>(t.compactor.className, { className: t.compactor.className });
 
 export const Api = Cloudflare.Worker("AnalyticsApi", {
   name: `${t.worker}-${instance}`,
@@ -32,6 +33,7 @@ export const Api = Cloudflare.Worker("AnalyticsApi", {
     [t.durable.binding]: Shard,
     [t.catalog.binding]: Catalog,
     [t.exporter.binding]: Exporter,
+    [t.compactor.binding]: Compactor,
     CATALOG_WAREHOUSE: `s3://${t.bucket.name}-${instance}`,
     SHARD_COUNT: String(t.shardCount),
     SLATE_CONFIG: process.env.SLATE_CONFIG ?? "{}",
@@ -40,6 +42,15 @@ export const Api = Cloudflare.Worker("AnalyticsApi", {
     ANALYTICS_TAIL_EVICTION: process.env.ANALYTICS_TAIL_EVICTION ?? "0",
     EXPORT_IDLE_MS: process.env.EXPORT_IDLE_MS ?? "2000",
     EXPORT_TUNING: process.env.EXPORT_TUNING ?? "{}",
+    // lake-compute (Rust): in local development a Docker container reached by URL, reading
+    // and writing this Worker's emulated R2 through the dev-only /__lake-s3 route.
+    ...(process.env.LAKE_COMPUTE_URL ? { LAKE_COMPUTE_URL: process.env.LAKE_COMPUTE_URL, LAKE_COMPUTE_TOKEN: process.env.LAKE_COMPUTE_TOKEN ?? "" } : {}),
+    ...(process.env.LAKE_GATEWAY_KEY ? { LAKE_GATEWAY_KEY: process.env.LAKE_GATEWAY_KEY } : {}),
+    R2_GATEWAY_BUCKETS: JSON.stringify({ [`${t.bucket.name}-${instance}`]: t.bucket.binding }),
+    COMPACT_INTERVAL_MS: process.env.COMPACT_INTERVAL_MS ?? "600000",
+    COMPACT_MIN_FILES: process.env.COMPACT_MIN_FILES ?? "8",
+    ...(process.env.COMPACT_SNAPSHOT_AGE_MS ? { COMPACT_SNAPSHOT_AGE_MS: process.env.COMPACT_SNAPSHOT_AGE_MS } : {}),
+    ...(process.env.COMPACT_FILE_GRACE_MS ? { COMPACT_FILE_GRACE_MS: process.env.COMPACT_FILE_GRACE_MS } : {}),
   },
 });
 

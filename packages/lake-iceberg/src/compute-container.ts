@@ -14,7 +14,7 @@
  * Host Workers re-export both classes and bind the DO with a container image.
  */
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { type QuerySource, type RewriteRequest, LakeComputeClient } from "./compute.ts";
+import { type LakeCompute, type QueryResponse, type QuerySource, type RewriteRequest, type RewriteResponse, LakeComputeClient } from "./compute.ts";
 
 export interface LakeComputeEnv {
   /** JSON {"<bucket>": "<R2 binding>"}: the only buckets the container can reach. */
@@ -26,6 +26,22 @@ export interface LakeComputeEnv {
 }
 
 const PORT = 50051;
+
+export type { LakeCompute };
+
+/**
+ * Pick the transport: `url` (any reachable service, e.g. a local Docker container in
+ * development) or the container-backed Durable Object binding (production shape).
+ */
+export function lakeCompute(o: { url?: string; token?: string; binding?: DurableObjectNamespace<LakeComputeContainer>; instance?: string }): LakeCompute {
+  if (o.url) return new LakeComputeClient(o.url, { token: o.token });
+  if (!o.binding) throw new Error("lake-compute is not configured (set a URL or bind LakeComputeContainer)");
+  const stub = () => o.binding!.getByName(o.instance ?? "lake-compute-0");
+  return {
+    rewrite: async (req) => (await stub().rewrite(req)) as unknown as RewriteResponse,
+    query: async (sql, sources, setup) => (await stub().query(sql, sources, setup)) as unknown as QueryResponse,
+  };
+}
 const GATEWAY_HOST = "r2.internal";
 
 export class LakeComputeContainer extends DurableObject<LakeComputeEnv> {
@@ -74,8 +90,8 @@ export class LakeComputeContainer extends DurableObject<LakeComputeEnv> {
     return (await this.client()).rewrite(req);
   }
 
-  async query(sql: string, sources: QuerySource[]) {
-    return (await this.client()).query(sql, sources);
+  async query(sql: string, sources: QuerySource[], setup: string[] = []) {
+    return (await this.client()).query(sql, sources, setup);
   }
 }
 
@@ -83,61 +99,77 @@ const xml = (s: string) => s.replace(/[<>&'"]/g, (c) => ({ "<": "&lt;", ">": "&g
 const etag = (e: string) => `"${e.replace(/"/g, "")}"`;
 
 export class R2S3Gateway extends WorkerEntrypoint<LakeComputeEnv> {
-  override async fetch(req: Request): Promise<Response> {
-    const url = new URL(req.url);
-    const parts = url.pathname.split("/").slice(1);
-    const bucketName = decodeURIComponent(parts.shift() ?? "");
-    const map = JSON.parse(this.env.R2_GATEWAY_BUCKETS ?? "{}") as Record<string, string>;
-    const binding = map[bucketName];
-    const bucket = binding ? (this.env[binding] as R2Bucket | undefined) : undefined;
-    if (!bucket) return s3Error(403, "AccessDenied", `bucket ${bucketName} is not exposed to this container`);
-    const key = parts.map(decodeURIComponent).join("/");
-
-    if (!key && req.method === "GET") return this.list(bucket, bucketName, url.searchParams);
-    if (!key) return s3Error(400, "InvalidRequest", "missing key");
-    if (req.method === "HEAD") {
-      const o = await bucket.head(key);
-      if (!o) return new Response(null, { status: 404 });
-      return new Response(null, { status: 200, headers: meta(o) });
-    }
-    if (req.method === "GET") {
-      const range = parseRange(req.headers.get("range"));
-      const o = await bucket.get(key, range ? { range } : undefined);
-      if (!o) return s3Error(404, "NoSuchKey", key);
-      const h = meta(o);
-      if (!range) return new Response(o.body, { status: 200, headers: h });
-      const r = o.range as { offset?: number; length?: number; suffix?: number } | undefined;
-      const start = r?.suffix !== undefined ? Math.max(0, o.size - r.suffix) : (r?.offset ?? 0);
-      const len = r?.suffix !== undefined ? o.size - start : (r?.length ?? o.size - start);
-      h.set("content-length", String(len));
-      h.set("content-range", `bytes ${start}-${start + len - 1}/${o.size}`);
-      return new Response(o.body, { status: 206, headers: h });
-    }
-    if (req.method === "PUT") {
-      const body = new Uint8Array(await req.arrayBuffer());
-      const o = await bucket.put(key, body);
-      if (!o) return s3Error(412, "PreconditionFailed", key);
-      return new Response(null, { status: 200, headers: { etag: etag(o.etag) } });
-    }
-    if (req.method === "DELETE") {
-      await bucket.delete(key);
-      return new Response(null, { status: 204 });
-    }
-    return s3Error(501, "NotImplemented", `${req.method} is not supported by the gateway`);
+  override fetch(req: Request): Promise<Response> {
+    return handleS3Gateway(req, this.env);
   }
+}
 
-  private async list(bucket: R2Bucket, name: string, q: URLSearchParams) {
-    const prefix = q.get("prefix") ?? "";
-    const delimiter = q.get("delimiter") ?? undefined;
-    const res = await bucket.list({ prefix, delimiter, cursor: q.get("continuation-token") ?? undefined, limit: Math.min(1000, Number(q.get("max-keys") ?? 1000)) });
-    const body =
-      `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${xml(name)}</Name><Prefix>${xml(prefix)}</Prefix><KeyCount>${res.objects.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>${res.truncated}</IsTruncated>` +
-      (res.truncated ? `<NextContinuationToken>${xml(res.cursor)}</NextContinuationToken>` : "") +
-      res.objects.map((o) => `<Contents><Key>${xml(o.key)}</Key><LastModified>${o.uploaded.toISOString()}</LastModified><ETag>${xml(etag(o.etag))}</ETag><Size>${o.size}</Size><StorageClass>STANDARD</StorageClass></Contents>`).join("") +
-      res.delimitedPrefixes.map((p) => `<CommonPrefixes><Prefix>${xml(p)}</Prefix></CommonPrefixes>`).join("") +
-      `</ListBucketResult>`;
-    return new Response(body, { status: 200, headers: { "content-type": "application/xml" } });
+/**
+ * The S3 subset lake-compute uses (HEAD, ranged GET, PUT, DELETE, ListObjectsV2),
+ * served from R2 bindings named in `R2_GATEWAY_BUCKETS`. As the container's
+ * outbound handler no check is needed (only its egress reaches it). Mounted as a
+ * Worker route for local development (`o.pathPrefix`), `o.accessKey` must equal the
+ * SigV4 access key id the caller signs with.
+ */
+export async function handleS3Gateway(req: Request, env: LakeComputeEnv, o: { pathPrefix?: string; accessKey?: string } = {}): Promise<Response> {
+  if (o.accessKey !== undefined) {
+    const m = (req.headers.get("authorization") ?? "").match(/Credential=([^/,\s]+)\//);
+    if (!m || m[1] !== o.accessKey) return s3Error(403, "AccessDenied", "bad access key");
   }
+  const url = new URL(req.url);
+  const path = o.pathPrefix && url.pathname.startsWith(o.pathPrefix) ? url.pathname.slice(o.pathPrefix.length) : url.pathname;
+  const parts = path.split("/").slice(1);
+  const bucketName = decodeURIComponent(parts.shift() ?? "");
+  const map = JSON.parse(env.R2_GATEWAY_BUCKETS ?? "{}") as Record<string, string>;
+  const binding = map[bucketName];
+  const bucket = binding ? (env[binding] as R2Bucket | undefined) : undefined;
+  if (!bucket) return s3Error(403, "AccessDenied", `bucket ${bucketName} is not exposed to this container`);
+  const key = parts.map(decodeURIComponent).join("/");
+
+  if (!key && req.method === "GET") return listObjects(bucket, bucketName, url.searchParams);
+  if (!key) return s3Error(400, "InvalidRequest", "missing key");
+  if (req.method === "HEAD") {
+    const o = await bucket.head(key);
+    if (!o) return new Response(null, { status: 404 });
+    return new Response(null, { status: 200, headers: meta(o) });
+  }
+  if (req.method === "GET") {
+    const range = parseRange(req.headers.get("range"));
+    const o = await bucket.get(key, range ? { range } : undefined);
+    if (!o) return s3Error(404, "NoSuchKey", key);
+    const h = meta(o);
+    if (!range) return new Response(o.body, { status: 200, headers: h });
+    const r = o.range as { offset?: number; length?: number; suffix?: number } | undefined;
+    const start = r?.suffix !== undefined ? Math.max(0, o.size - r.suffix) : (r?.offset ?? 0);
+    const len = r?.suffix !== undefined ? o.size - start : (r?.length ?? o.size - start);
+    h.set("content-length", String(len));
+    h.set("content-range", `bytes ${start}-${start + len - 1}/${o.size}`);
+    return new Response(o.body, { status: 206, headers: h });
+  }
+  if (req.method === "PUT") {
+    const body = new Uint8Array(await req.arrayBuffer());
+    const o = await bucket.put(key, body);
+    if (!o) return s3Error(412, "PreconditionFailed", key);
+    return new Response(null, { status: 200, headers: { etag: etag(o.etag) } });
+  }
+  if (req.method === "DELETE") {
+    await bucket.delete(key);
+    return new Response(null, { status: 204 });
+  }
+  return s3Error(501, "NotImplemented", `${req.method} is not supported by the gateway`);
+}
+
+async function listObjects(bucket: R2Bucket, name: string, q: URLSearchParams) {
+  const prefix = q.get("prefix") ?? "";
+  const delimiter = q.get("delimiter") ?? undefined;
+  const res = await bucket.list({ prefix, delimiter, cursor: q.get("continuation-token") ?? undefined, limit: Math.min(1000, Number(q.get("max-keys") ?? 1000)) });
+  const body =
+    `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${xml(name)}</Name><Prefix>${xml(prefix)}</Prefix><KeyCount>${res.objects.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>${res.truncated}</IsTruncated>` +
+    (res.truncated ? `<NextContinuationToken>${xml(res.cursor)}</NextContinuationToken>` : "") +
+    res.objects.map((o) => `<Contents><Key>${xml(o.key)}</Key><LastModified>${o.uploaded.toISOString()}</LastModified><ETag>${xml(etag(o.etag))}</ETag><Size>${o.size}</Size><StorageClass>STANDARD</StorageClass></Contents>`).join("") +
+    res.delimitedPrefixes.map((p) => `<CommonPrefixes><Prefix>${xml(p)}</Prefix></CommonPrefixes>`).join("") +
+    `</ListBucketResult>`;
+  return new Response(body, { status: 200, headers: { "content-type": "application/xml" } });
 }
 
 function meta(o: R2Object): Headers {

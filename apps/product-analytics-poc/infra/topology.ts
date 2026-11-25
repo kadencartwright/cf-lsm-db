@@ -9,5 +9,6 @@ export const topology = {
   durable: { binding: "SHARD", className: "ShardOwner" },
   catalog: { binding: "ICEBERG_CATALOG", className: "IcebergCatalogDO" },
   exporter: { binding: "EXPORTER", className: "ExportCoordinator" },
+  compactor: { binding: "COMPACTOR", className: "LayoutCompactor" },
   shardCount: 4,
 } as const;

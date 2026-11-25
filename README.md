@@ -21,6 +21,7 @@ above it (`scripts/check-boundaries.ts`, run by `pnpm test`).
 > The Cloudflare R2 temporary-credential issuer is exercised only against a
 > mocked API.
 
+Where things run: [docs/runtime-placement.md](docs/runtime-placement.md) (Workers/DOs for everything that can run there, the Rust lake-compute container for the rest, Node only for local orchestration).
 Design: [docs/architecture.md](docs/architecture.md) (DB),
 [docs/analytics-iceberg.md](docs/analytics-iceberg.md) (lake + POC),
 [docs/unit-economics.md](docs/unit-economics.md) (costs). Measurements:
