@@ -1,0 +1,19 @@
+{
+  "baseline": {
+    "at": "2026-11-25T17:43:15.313Z",
+    "node": "v24.19.0",
+    "n": 20000,
+    "write_batches_of_50_ms": 57.4,
+    "write_batches_of_50_per_s": 348224,
+    "point_get_memtable_ms": 3.2,
+    "point_get_memtable_per_s": 890146,
+    "point_get_sst_ms": 13.8,
+    "point_get_sst_per_s": 207671,
+    "scan_all_pages_1000_ms": 9.5,
+    "scan_all_pages_1000_per_s": 2101445,
+    "overwrite_flush_compact_ms": 198.1,
+    "overwrite_flush_compact_per_s": 302843,
+    "recover_open_ms": 2.8,
+    "recover_open_per_s": 357
+  }
+}
