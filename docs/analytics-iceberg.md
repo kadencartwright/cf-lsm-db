@@ -44,6 +44,25 @@
 
 The PyIceberg-written zstd table of the same size read 19–30 MiB per 30-day query. The TypeScript writer's sorted-by-team files with row-group statistics, plus dictionary encoding, read less.
 
+### Default writer: Rust→wasm with zstd level 3
+
+See [benchmark-parquet.md](benchmark-parquet.md) for the writer comparison.
+
+| run | rows | data | files | bytes per event | write time |
+|---|---:|---:|---:|---:|---|
+| end-to-end, 1M (`pnpm lake e2e`) | 1,000,000 | 79.2 MiB | 124 | ~83 B | exactly-once export and DuckDB verify passed |
+| bulk, 10M | 10,000,000 | 808 MiB | 155 | ~85 B | 163.5 s, ~61k rows/s (TS gzip writer 305 s; Python 117.5 s) |
+| bulk, 100M | 100,000,000 | 7.9 GiB | 620 | ~85 B | 2,444 s, ~41k rows/s (Python 1,260 s) |
+
+**Queries on 100M events** (DuckDB via Node, counting proxy):
+
+| team | events | 30-day queries | 7-day trends |
+|---|---:|---|---|
+| biggest | 23.4M | 2.1–2.9 s, 169–293 MiB | 0.52 s, 42 MiB |
+| median | 309k | 0.86–1.1 s, 81–95 MiB | 0.23 s, 21 MiB |
+
+In these bulk loads, generating the synthetic events in TypeScript costs more than writing Parquet. The bulk numbers therefore understate the writer's gain for exports, which read existing rows.
+
 
 Everything here ran locally on Docker:
 
