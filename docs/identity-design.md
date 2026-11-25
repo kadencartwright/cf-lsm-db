@@ -1,10 +1,12 @@
 # Identity merging: design (for review, not implemented)
 
-**Decisions already taken**
+**Status**
 
-- Person ids stay **derived, with no write-time coordination**: a person's id
-  is a function of its group's facts, whatever order they arrived in.
 - This document comes before any code.
+- **The person-id model is an open decision:** see
+  [Decision: how person ids are chosen](#decision-how-person-ids-are-chosen).
+- Everything else here (facts, guards, materializer, queries, API) is shared by
+  all three options. Where an option changes a part, that is noted.
 
 ## Where it stands (`apps/product-analytics-poc/src/identity.ts`)
 
@@ -51,32 +53,10 @@ Unmerge is a plain delete of the link key. Within the team's shard, last
 write per key wins by `seq`, so a link can be retracted and re-added
 deterministically.
 
-### Canonical id: order-free, but stable in the common case
+### Canonical id: see the decision below
 
-Each group's canonical id is the minimum of its members under the order
-`(rank, distinct_id)`, where rank is:
-
-- 0 for an identified id;
-- 1 for an anonymous one.
-
-Under that rule:
-
-- **Typical case (anonymous devices plus one login):** the person id is the
-  login. It never changes as more devices or anonymous ids join. That covers
-  almost all merges.
-- **Groups with no identified id yet:** the id is the smallest anonymous id,
-  and it switches to the login once the user identifies. That is one rename at
-  identification, the same moment PostHog re-attributes.
-- **A merge of two identified groups:** this is the only case that renames an
-  established person. Guards (below) refuse it by default.
-
-The rule depends only on the group's membership, so unmerge (splitting a
-group) also just recomputes.
-
-**Known cost of the choice:** ids are *mostly* stable, not guaranteed. Anything
-stored outside (cohort exports, caches) must key on `distinct_id`, or tolerate
-the renames listed above. The serialized alternative would make ids
-permanent; it was rejected to avoid write-time coordination.
+The materializer below works with any of the three options. Only the rule that
+picks a merged group's id changes.
 
 ### Materialization: an identity cursor, not union-find on read
 
@@ -162,6 +142,87 @@ This keeps the write path coordination-free and the guards true.
   merges and unmerges.
 - I'd do it only after the above.
 
+## Decision: how person ids are chosen
+
+What all three options share:
+
+- the same facts, in the same per-shard order;
+- the same overrides, and the same query integration.
+
+They differ in **when** and **on what basis** a merged group's id is chosen.
+
+### Option A: derived from membership (order-free)
+
+- **Rule:** id = the minimum of the group's members by `(rank, distinct_id)`,
+  where identified ids rank first.
+- **Computed by:** the materializer, from membership alone.
+- **Stability:** stable in the common case (devices joining one login). It
+  changes when:
+  - an anonymous-only group logs in;
+  - two identified groups merge;
+  - a smaller identified id joins later.
+- **Unmerge:** recompute each side from its membership. Simplest of the three.
+- **Rebuild:** any replay order gives the same result.
+
+### Option B: stable, decided by the ordered log (recommended)
+
+- **Rule:** when two groups merge, the **older group keeps its id**. "Older"
+  means its first fact has the lower `seq`; ties are impossible within a shard.
+  The losing group's members get overrides pointing to the winner. A new
+  group's id is its first member's `distinct_id` (`person:<id>`).
+- **Computed by:** the same single materializer per shard, applying facts in
+  `seq` order. Writers still only append facts, so there is **no write-path
+  coordination**.
+- **Stability:** an id never changes once assigned, except when an unmerge
+  splits the group: the side without the founding member gets a new id.
+- **Unmerge:** replay the affected group's surviving facts in `seq` order (each
+  fact's `seq` is the version the DB returns). The result is deterministic, but
+  takes a little more work than in A.
+- **Rebuild:** replaying the log from `seq` 0 reproduces every id exactly. This
+  is deterministic, but depends on the log's order rather than on membership
+  alone. That is fine, because the log is the source of truth and its order is
+  fixed.
+- **Cost vs A:**
+  - the materializer must keep each group's founding `seq` (one field in
+    `pmem`);
+  - the person id no longer tells you "the smallest/identified member".
+
+  If the identified id should be the visible name, keep that as a property
+  (`$identified_id`), not as the key.
+
+### Option C: stable, decided synchronously on the write path
+
+- **Rule:** the same as B ("existing group wins"), but decided inside the
+  `identify` request by a per-team identity Durable Object. It reads the
+  current state, then writes the link and the overrides in one batch.
+- **Stability:** the same as B.
+- **What C gives that B doesn't:**
+  - overrides are current the moment `identify` returns (no materializer lag);
+  - guards are exact at write time (no parked links).
+- **Cost:**
+  - every `identify` is a DO round trip;
+  - a hot team's identity traffic is serialized through one object;
+  - two persistence paths (the DO's view and the DB) must stay consistent:
+    crashes need the same idempotent-batch care as the exporter.
+
+### Comparison
+
+| | A: derived | **B: ordered log** | C: synchronous DO |
+|---|---|---|---|
+| Id changes after assignment | sometimes (see A) | only on unmerge (split side) | only on unmerge (split side) |
+| Write-path cost | append fact | append fact | DO round trip + batch |
+| Overrides freshness | materializer lag | materializer lag | immediate |
+| Guards | Worker pre-check + parked links | Worker pre-check + parked links | exact |
+| Unmerge | recompute from membership | replay group in `seq` order | replay or recompute in the DO |
+| Rebuild from facts | yes, order-free | yes, deterministic replay | yes (same replay as B) |
+| Matches PostHog's "person ids don't change" | partly | yes | yes |
+
+**Recommendation: B.** It has the stability of C with the write path of A. The
+materializer lag that B and C differ on is already surfaced as the identity
+watermark, the same contract the export watermark uses. Choose C only if
+`identify` must be visible to queries immediately; that can also be added to B
+later, by having the query apply unmaterialized facts from the tail.
+
 ## API
 
 | route | change |
@@ -179,8 +240,10 @@ This keeps the write path coordination-free and the guards true.
   overrides (property test).
 - **Incremental = rebuild:** the materializer's incremental result equals a
   from-scratch rebuild after random links and unmerges.
-- **Stability:** adding anonymous ids to an identified group never changes its
-  id.
+- **Stability:**
+  - A: adding anonymous ids to an identified group never changes its id;
+  - B/C: no merge ever changes an existing group's id;
+  - B/C: a full replay reproduces every id.
 - **Guards:**
   - denylisted ids refused;
   - identified-to-identified merges refused without `force`;
@@ -205,9 +268,8 @@ This keeps the write path coordination-free and the guards true.
 
 ## Open questions for review
 
-1. Is the rank rule (identified id wins, then smallest) the right canonical
-   choice? The alternative is "earliest-seen id", but that needs first-seen
-   timestamps as facts, and a late-arriving older event would rename.
+1. **Person-id model: A, B or C** (see the decision section). If A: is
+   "identified first, then smallest" the right rule?
 2. Should parked links be auto-applied when a guard later clears (for example,
    after an unmerge), or stay parked until an admin acts?
 3. Is 1,000 ids a sensible default group cap?
